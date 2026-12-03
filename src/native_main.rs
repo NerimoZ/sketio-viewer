@@ -36,7 +36,7 @@ use native_paint::{
 use rich_edit::{CharRange, wide};
 use rtf::{LinkTarget, Rendered, Theme, render};
 use windows_sys::Win32::{
-    Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+    Foundation::{CloseHandle, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::{
         Dwm::{
             DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
@@ -49,7 +49,10 @@ use windows_sys::Win32::{
             SetTextColor, SetWindowRgn, UpdateWindow,
         },
     },
-    System::LibraryLoader::GetModuleHandleW,
+    System::{
+        LibraryLoader::GetModuleHandleW,
+        Threading::{CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW},
+    },
     UI::{
         Controls::{EM_GETLINECOUNT, EM_SETCUEBANNER, EM_SETSEL, WM_MOUSELEAVE},
         HiDpi::{
@@ -152,6 +155,18 @@ struct Controls {
 
 impl Controls {
     fn create(window: HWND) -> io::Result<Self> {
+        Ok(Self {
+            document: Self::reader(window)?,
+            query: ptr::null_mut(),
+            replacement: ptr::null_mut(),
+            search: ptr::null_mut(),
+        })
+    }
+
+    fn create_search(&mut self, window: HWND) -> io::Result<()> {
+        if !self.search.is_null() {
+            return Ok(());
+        }
         let search = child(
             window,
             SEARCH_SURFACE,
@@ -159,6 +174,7 @@ impl Controls {
             "",
             WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
         )?;
+        let search_owner = ChildWindow(search);
         let query = child(
             search,
             SEARCH_EDIT,
@@ -173,13 +189,11 @@ impl Controls {
             "",
             WS_TABSTOP | WS_CLIPSIBLINGS | ES_AUTOHSCROLL as u32,
         )?;
-        let document = Self::reader(window)?;
-        Ok(Self {
-            document,
-            query,
-            replacement,
-            search,
-        })
+        self.query = query;
+        self.replacement = replacement;
+        self.search = search;
+        mem::forget(search_owner);
+        Ok(())
     }
 
     fn reader(window: HWND) -> io::Result<HWND> {
@@ -1397,6 +1411,9 @@ impl App {
 
     fn place_search(&self) {
         let search = self.controls.search;
+        if search.is_null() {
+            return;
+        }
         if !self.find_open && self.find_slide.is_none() {
             visible(search, false);
             return;
@@ -1448,6 +1465,10 @@ impl App {
     }
 
     fn show_find(&mut self, open: bool) {
+        if open && let Err(error) = self.controls.create_search(self.window) {
+            alert(self.window, &error.to_string());
+            return;
+        }
         if self.find_open != open {
             self.find_open = open;
             let offset = if open { 0 } else { -10 };
@@ -1489,7 +1510,9 @@ impl App {
     }
 
     fn repaint_find(&self) {
-        unsafe { InvalidateRect(self.controls.search, ptr::null(), 0) };
+        if !self.controls.search.is_null() {
+            unsafe { InvalidateRect(self.controls.search, ptr::null(), 0) };
+        }
     }
 
     fn sync_scroll(&mut self) {
@@ -2083,7 +2106,8 @@ impl App {
         self.char_count = source.chars().count();
         let tab = &mut self.tabs[self.active_tab];
         let was_dirty = tab.draft.is_some();
-        tab.draft = (file_edit::normalized(&self.document.source) != source).then_some(source);
+        tab.draft =
+            (!file_edit::matches_normalized(&self.document.source, &source)).then_some(source);
         if was_dirty != tab.draft.is_some() {
             self.update_title();
             self.redraw_tab_strip();
@@ -2779,9 +2803,7 @@ impl App {
                 }
             }
             NEW_WINDOW => {
-                let result = env::current_exe()
-                    .and_then(|exe| std::process::Command::new(exe).arg("--new-window").spawn());
-                if let Err(error) = result {
+                if let Err(error) = new_window() {
                     alert(self.window, &error.to_string());
                 }
             }
@@ -4259,6 +4281,44 @@ fn set_window_icons(window: HWND) {
             unsafe { SendMessageW(window, WM_SETICON, kind as WPARAM, icon as LPARAM) };
         }
     }
+}
+
+fn new_window() -> io::Result<()> {
+    // The executable path is passed separately. The command line still needs
+    // argv[0] for the child's argument parser. Windows file names cannot contain quotes.
+    let exe = env::current_exe()?;
+    let mut command = std::ffi::OsString::from("\"");
+    command.push(&exe);
+    command.push("\" --new-window");
+    let mut command = wide(command);
+    let startup = STARTUPINFOW {
+        cb: size_of::<STARTUPINFOW>() as u32,
+        ..unsafe { mem::zeroed() }
+    };
+    let mut process = mem::MaybeUninit::<PROCESS_INFORMATION>::uninit();
+    let result = unsafe {
+        CreateProcessW(
+            wide(exe).as_ptr(),
+            command.as_mut_ptr(),
+            ptr::null(),
+            ptr::null(),
+            0,
+            0,
+            ptr::null(),
+            ptr::null(),
+            &startup,
+            process.as_mut_ptr(),
+        )
+    };
+    if result == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    unsafe {
+        let process = process.assume_init();
+        CloseHandle(process.hThread);
+        CloseHandle(process.hProcess);
+    }
+    Ok(())
 }
 
 fn window_title(doc: &Document) -> String {

@@ -10,6 +10,8 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use similar::algorithms::{Capture, Compact, Replace, histogram};
+
 use crate::{
     document::{Document, reserved_windows_name},
     rich_edit::wide,
@@ -32,6 +34,22 @@ pub fn normalized(source: &str) -> Cow<'_, str> {
     }
     output.push_str(rest);
     Cow::Owned(output)
+}
+
+/// Compare an editor snapshot with the on-disk line endings without allocating
+/// a normalized copy of the whole original for each edit.
+pub fn matches_normalized(mut original: &str, mut editor: &str) -> bool {
+    while let Some((line, remaining)) = original.split_once('\r') {
+        let Some(next) = editor
+            .strip_prefix(line)
+            .and_then(|tail| tail.strip_prefix('\n'))
+        else {
+            return false;
+        };
+        editor = next;
+        original = remaining.strip_prefix('\n').unwrap_or(remaining);
+    }
+    original == editor
 }
 
 fn ending_at(line: &str) -> &str {
@@ -75,8 +93,17 @@ fn restore_endings(original: &str, edited: &str) -> String {
         .iter()
         .map(|line| &line[..line.len() - ending_at(line).len()])
         .collect();
+    let mut changes = Compact::new(Replace::new(Capture::new()), &contents[..], &new[..]);
+    histogram::diff(
+        &mut changes,
+        &contents[..],
+        0..contents.len(),
+        &new[..],
+        0..new.len(),
+    )
+    .unwrap();
     let mut output = String::with_capacity(edited.len());
-    for operation in similar::capture_diff_slices(similar::Algorithm::Histogram, &contents, &new) {
+    for operation in changes.into_inner().into_inner().into_ops() {
         let old_range = operation.old_range();
         for (offset, index) in operation.new_range().enumerate() {
             output.push_str(new[index]);
@@ -94,27 +121,33 @@ fn restore_endings(original: &str, edited: &str) -> String {
     output
 }
 
-fn encode(source: &str, encoding: &str) -> Vec<u8> {
+fn encode<'a>(source: &'a str, encoding: &str) -> Cow<'a, [u8]> {
     match encoding {
-        "UTF-16 LE" => [0xff, 0xfe]
-            .into_iter()
-            .chain(source.encode_utf16().flat_map(u16::to_le_bytes))
-            .collect(),
-        "UTF-16 BE" => [0xfe, 0xff]
-            .into_iter()
-            .chain(source.encode_utf16().flat_map(u16::to_be_bytes))
-            .collect(),
-        "UTF-8 BOM" => [0xef, 0xbb, 0xbf]
-            .into_iter()
-            .chain(source.bytes())
-            .collect(),
-        _ => source.as_bytes().to_vec(),
+        "UTF-16 LE" => Cow::Owned(
+            [0xff, 0xfe]
+                .into_iter()
+                .chain(source.encode_utf16().flat_map(u16::to_le_bytes))
+                .collect(),
+        ),
+        "UTF-16 BE" => Cow::Owned(
+            [0xfe, 0xff]
+                .into_iter()
+                .chain(source.encode_utf16().flat_map(u16::to_be_bytes))
+                .collect(),
+        ),
+        "UTF-8 BOM" => Cow::Owned(
+            [0xef, 0xbb, 0xbf]
+                .into_iter()
+                .chain(source.bytes())
+                .collect(),
+        ),
+        _ => Cow::Borrowed(source.as_bytes()),
     }
 }
 
 pub fn save(document: &Document, path: &Path, text: &str) -> Result<Document, String> {
     let original = encode(&document.source, document.encoding);
-    write(document, path, text, Some(original))
+    write(document, path, text, Some(original.as_ref()))
 }
 
 pub fn save_as(document: &Document, path: &Path, text: &str) -> Result<Document, String> {
@@ -134,7 +167,7 @@ pub fn save_as(document: &Document, path: &Path, text: &str) -> Result<Document,
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => return Err(error.to_string()),
     };
-    write(document, path, text, original)
+    write(document, path, text, original.as_deref())
 }
 
 pub(crate) fn file_information(file: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
@@ -151,10 +184,15 @@ fn verify_original(file: &mut File, original: &[u8]) -> io::Result<()> {
     if file.metadata()?.len() != original.len() as u64 {
         return Err(conflict());
     }
-    let mut contents = Vec::new();
-    file.take(original.len() as u64 + 1)
-        .read_to_end(&mut contents)?;
-    if contents != original {
+    let mut buffer = vec![0; 128 * 1024];
+    for expected in original.chunks(buffer.len()) {
+        let actual = &mut buffer[..expected.len()];
+        file.read_exact(actual)?;
+        if actual != expected {
+            return Err(conflict());
+        }
+    }
+    if file.read(&mut buffer[..1])? != 0 {
         return Err(conflict());
     }
     Ok(())
@@ -164,7 +202,7 @@ fn write(
     document: &Document,
     path: &Path,
     text: &str,
-    original: Option<Vec<u8>>,
+    original: Option<&[u8]>,
 ) -> Result<Document, String> {
     let source = match document.line_endings {
         "Mixed" => restore_endings(&document.source, text),
@@ -182,7 +220,7 @@ fn write(
     } else {
         path.to_owned()
     };
-    let existing = if let Some(original) = original.as_deref() {
+    let existing = if let Some(original) = original {
         let handle = OpenOptions::new()
             .read(true)
             .write(true)
@@ -275,6 +313,12 @@ mod tests {
     fn save_preserves_utf16_bom_and_existing_mixed_line_endings() {
         let original = "a\r\nb\rc\n";
         assert_eq!(normalized(original), "a\nb\nc\n");
+        for text in ["", "a", "\r", "\n\n\r\n\r", original, "🦀\r\n𐀀\r\r\n"] {
+            let expected = normalized(text);
+            assert!(matches_normalized(text, &expected));
+            assert!(!matches_normalized(text, &format!("{expected}x")));
+            assert!(!matches_normalized(text, &format!("x{expected}")));
+        }
         assert_eq!(restore_endings(original, "a\nB\nc\n"), "a\r\nB\rc\n");
         assert_eq!(
             restore_endings(original, "a\nnew\nb\nc\n"),
@@ -284,7 +328,7 @@ mod tests {
             restore_endings("a\r\nb\nc\rd\r\ne", "new\na\nb\nc\nd\neX"),
             "new\r\na\r\nb\nc\rd\r\neX"
         );
-        assert_eq!(encode("Ж", "UTF-16 BE"), [0xfe, 0xff, 0x04, 0x16]);
+        assert_eq!(encode("Ж", "UTF-16 BE").as_ref(), [0xfe, 0xff, 0x04, 0x16]);
     }
 
     fn volume_capabilities(path: &Path) -> (String, u32) {

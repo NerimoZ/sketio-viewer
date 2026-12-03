@@ -179,12 +179,7 @@ pub fn search_units(control: HWND) -> Vec<u16> {
     if is_read_only(control) {
         normalize_search_units(&mut text);
     } else {
-        crate::editor_text::decode(&mut text);
-        for unit in &mut text {
-            if *unit == 13 {
-                *unit = 10;
-            }
-        }
+        normalize_source_units(&mut text);
     }
     text
 }
@@ -211,10 +206,31 @@ fn normalize_search_units(text: &mut [u16]) {
 
 fn get_text(control: HWND, flags: u32) -> String {
     let mut text = get_text_units(control, flags);
-    if !is_read_only(control) {
-        crate::editor_text::decode(&mut text);
+    if is_read_only(control) {
+        normalize_newlines(&mut text);
+    } else {
+        normalize_source_units(&mut text);
     }
-    String::from_utf16_lossy(&text).replace('\r', "\n")
+    if text.iter().all(|&unit| unit < 128) {
+        let bytes = text.iter().map(|&unit| unit as u8).collect();
+        // Every element above was checked to be ASCII.
+        unsafe { String::from_utf8_unchecked(bytes) }
+    } else {
+        String::from_utf16_lossy(&text)
+    }
+}
+
+fn normalize_source_units(text: &mut [u16]) {
+    crate::editor_text::decode(text);
+    normalize_newlines(text);
+}
+
+fn normalize_newlines(text: &mut [u16]) {
+    for unit in text {
+        if *unit == 13 {
+            *unit = 10;
+        }
+    }
 }
 
 fn get_text_units(control: HWND, flags: u32) -> Vec<u16> {

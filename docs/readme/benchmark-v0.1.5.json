@@ -1,0 +1,1298 @@
+{
+  "platform": "Windows 11 build 26200, Intel Core i3-10100F",
+  "desktop": "noninteractive Windows desktop",
+  "methods": {
+    "ready_ms": "process launch to loaded text available from RichEdit",
+    "memory_sample_ms_after_ready": 300,
+    "edit_save_ms": "replace first character, save through Viewer, verify saved bytes",
+    "samples": "nine per TXT test; 18 per 16 MiB save test; seven per Markdown test; each pass preceded by a warm-up"
+  },
+  "executables": {
+    "Sketio Viewer v0.1.4": 1078272,
+    "Sketio Viewer v0.1.5": 1016832,
+    "Windows Notepad 11.2609.11.0": 3212128,
+    "NeNe Nib 1.1.0": 4571648
+  },
+  "sha256": {
+    "Sketio Viewer v0.1.4": "347180bd422a637fd2d634c6dd030eae40ca4a846181f68da4bd715a7052e80d",
+    "Sketio Viewer v0.1.5": "99b2dee64c560ed765d5b6e1ec3a056e349d01faa2ee32654ff79b9b655bebb2"
+  },
+  "results": {
+    "txt_open": {
+      "4096": {
+        "Sketio Viewer v0.1.4": [
+          {
+            "ready_ms": 99.5315,
+            "window_ms": 57.7308,
+            "cpu_ms": 62.5,
+            "private_ws": 2.0625,
+            "peak_commit": 2.6796875
+          },
+          {
+            "ready_ms": 82.0188,
+            "window_ms": 49.2193,
+            "cpu_ms": 78.125,
+            "private_ws": 2.04296875,
+            "peak_commit": 2.66015625
+          },
+          {
+            "ready_ms": 89.8514,
+            "window_ms": 52.1751,
+            "cpu_ms": 78.125,
+            "private_ws": 2.05859375,
+            "peak_commit": 2.69140625
+          },
+          {
+            "ready_ms": 84.2867,
+            "window_ms": 50.5006,
+            "cpu_ms": 62.5,
+            "private_ws": 2.0546875,
+            "peak_commit": 2.6796875
+          },
+          {
+            "ready_ms": 98.3747,
+            "window_ms": 60.3053,
+            "cpu_ms": 93.75,
+            "private_ws": 2.0625,
+            "peak_commit": 2.69140625
+          },
+          {
+            "ready_ms": 86.8365,
+            "window_ms": 53.1279,
+            "cpu_ms": 78.125,
+            "private_ws": 2.06640625,
+            "peak_commit": 2.69140625
+          },
+          {
+            "ready_ms": 88.0918,
+            "window_ms": 50.3416,
+            "cpu_ms": 93.75,
+            "private_ws": 2.06640625,
+            "peak_commit": 2.69140625
+          },
+          {
+            "ready_ms": 128.9853,
+            "window_ms": 67.7372,
+            "cpu_ms": 125.0,
+            "private_ws": 2.0703125,
+            "peak_commit": 2.6953125
+          },
+          {
+            "ready_ms": 96.2549,
+            "window_ms": 54.9347,
+            "cpu_ms": 125.0,
+            "private_ws": 2.05078125,
+            "peak_commit": 2.68359375
+          }
+        ],
+        "Sketio Viewer v0.1.5": [
+          {
+            "ready_ms": 95.1809,
+            "window_ms": 57.504,
+            "cpu_ms": 62.5,
+            "private_ws": 2.0546875,
+            "peak_commit": 2.6796875
+          },
+          {
+            "ready_ms": 80.4147,
+            "window_ms": 49.4522,
+            "cpu_ms": 78.125,
+            "private_ws": 2.0546875,
+            "peak_commit": 2.68359375
+          },
+          {
+            "ready_ms": 74.8065,
+            "window_ms": 45.213,
+            "cpu_ms": 78.125,
+            "private_ws": 2.05859375,
+            "peak_commit": 2.6875
+          },
+          {
+            "ready_ms": 97.828,
+            "window_ms": 63.1043,
+            "cpu_ms": 78.125,
+            "private_ws": 2.10546875,
+            "peak_commit": 2.73828125
+          },
+          {
+            "ready_ms": 93.5853,
+            "window_ms": 56.2769,
+            "cpu_ms": 78.125,
+            "private_ws": 2.05078125,
+            "peak_commit": 2.6640625
+          },
+          {
+            "ready_ms": 123.9527,
+            "window_ms": 70.4893,
+            "cpu_ms": 109.375,
+            "private_ws": 2.0625,
+            "peak_commit": 2.6875
+          },
+          {
+            "ready_ms": 84.3622,
+            "window_ms": 50.5913,
+            "cpu_ms": 62.5,
+            "private_ws": 2.0546875,
+            "peak_commit": 2.68359375
+          },
+          {
+            "ready_ms": 92.111,
+            "window_ms": 57.3784,
+            "cpu_ms": 78.125,
+            "private_ws": 2.0546875,
+            "peak_commit": 2.67578125
+          },
+          {
+            "ready_ms": 97.5517,
+            "window_ms": 61.6736,
+            "cpu_ms": 31.25,
+            "private_ws": 2.05859375,
+            "peak_commit": 2.6875
+          }
+        ]
+      },
+      "4194304": {
+        "Sketio Viewer v0.1.4": [
+          {
+            "ready_ms": 355.2851,
+            "window_ms": 58.4696,
+            "cpu_ms": 328.125,
+            "private_ws": 14.53515625,
+            "peak_commit": 15.2265625
+          },
+          {
+            "ready_ms": 286.1699,
+            "window_ms": 53.4884,
+            "cpu_ms": 234.375,
+            "private_ws": 14.06640625,
+            "peak_commit": 14.94921875
+          },
+          {
+            "ready_ms": 317.4682,
+            "window_ms": 59.9969,
+            "cpu_ms": 296.875,
+            "private_ws": 14.07421875,
+            "peak_commit": 15.00390625
+          },
+          {
+            "ready_ms": 308.2314,
+            "window_ms": 57.2799,
+            "cpu_ms": 312.5,
+            "private_ws": 14.375,
+            "peak_commit": 15.03515625
+          },
+          {
+            "ready_ms": 324.6598,
+            "window_ms": 59.3499,
+            "cpu_ms": 296.875,
+            "private_ws": 14.96484375,
+            "peak_commit": 15.61328125
+          },
+          {
+            "ready_ms": 322.644,
+            "window_ms": 59.1785,
+            "cpu_ms": 312.5,
+            "private_ws": 15.02734375,
+            "peak_commit": 15.6875
+          },
+          {
+            "ready_ms": 350.6266,
+            "window_ms": 56.6945,
+            "cpu_ms": 296.875,
+            "private_ws": 14.51171875,
+            "peak_commit": 15.19140625
+          },
+          {
+            "ready_ms": 321.9668,
+            "window_ms": 67.0173,
+            "cpu_ms": 328.125,
+            "private_ws": 15.01171875,
+            "peak_commit": 15.6640625
+          },
+          {
+            "ready_ms": 310.1854,
+            "window_ms": 62.3412,
+            "cpu_ms": 281.25,
+            "private_ws": 14.07421875,
+            "peak_commit": 14.98828125
+          }
+        ],
+        "Sketio Viewer v0.1.5": [
+          {
+            "ready_ms": 342.5825,
+            "window_ms": 62.5718,
+            "cpu_ms": 359.375,
+            "private_ws": 14.41015625,
+            "peak_commit": 15.0859375
+          },
+          {
+            "ready_ms": 297.2563,
+            "window_ms": 55.222,
+            "cpu_ms": 265.625,
+            "private_ws": 14.3828125,
+            "peak_commit": 15.078125
+          },
+          {
+            "ready_ms": 348.2025,
+            "window_ms": 56.5984,
+            "cpu_ms": 312.5,
+            "private_ws": 14.99609375,
+            "peak_commit": 15.68359375
+          },
+          {
+            "ready_ms": 322.7602,
+            "window_ms": 70.0914,
+            "cpu_ms": 296.875,
+            "private_ws": 14.38671875,
+            "peak_commit": 15.0859375
+          },
+          {
+            "ready_ms": 333.85,
+            "window_ms": 54.3345,
+            "cpu_ms": 343.75,
+            "private_ws": 15.0234375,
+            "peak_commit": 15.69140625
+          },
+          {
+            "ready_ms": 327.3717,
+            "window_ms": 62.6046,
+            "cpu_ms": 296.875,
+            "private_ws": 14.97265625,
+            "peak_commit": 15.62890625
+          },
+          {
+            "ready_ms": 338.1165,
+            "window_ms": 57.5768,
+            "cpu_ms": 296.875,
+            "private_ws": 14.78125,
+            "peak_commit": 15.4453125
+          },
+          {
+            "ready_ms": 332.1068,
+            "window_ms": 71.6136,
+            "cpu_ms": 265.625,
+            "private_ws": 14.578125,
+            "peak_commit": 15.25390625
+          },
+          {
+            "ready_ms": 343.5333,
+            "window_ms": 62.7609,
+            "cpu_ms": 281.25,
+            "private_ws": 14.984375,
+            "peak_commit": 15.72265625
+          }
+        ]
+      },
+      "16777216": {
+        "Sketio Viewer v0.1.4": [
+          {
+            "ready_ms": 1017.122,
+            "window_ms": 67.9475,
+            "cpu_ms": 937.5,
+            "private_ws": 50.69140625,
+            "peak_commit": 51.484375
+          },
+          {
+            "ready_ms": 1116.2866,
+            "window_ms": 81.3214,
+            "cpu_ms": 1015.625,
+            "private_ws": 50.69140625,
+            "peak_commit": 51.4765625
+          },
+          {
+            "ready_ms": 1038.1707,
+            "window_ms": 73.7683,
+            "cpu_ms": 968.75,
+            "private_ws": 51.9921875,
+            "peak_commit": 52.7890625
+          },
+          {
+            "ready_ms": 1094.0539,
+            "window_ms": 73.1093,
+            "cpu_ms": 1046.875,
+            "private_ws": 51.40625,
+            "peak_commit": 53.91015625
+          },
+          {
+            "ready_ms": 1040.1143,
+            "window_ms": 85.4991,
+            "cpu_ms": 1062.5,
+            "private_ws": 51.9609375,
+            "peak_commit": 52.84765625
+          },
+          {
+            "ready_ms": 1001.3817,
+            "window_ms": 78.3455,
+            "cpu_ms": 984.375,
+            "private_ws": 50.62109375,
+            "peak_commit": 51.41015625
+          },
+          {
+            "ready_ms": 990.7213,
+            "window_ms": 74.2463,
+            "cpu_ms": 984.375,
+            "private_ws": 50.76171875,
+            "peak_commit": 51.546875
+          },
+          {
+            "ready_ms": 1070.973,
+            "window_ms": 68.0097,
+            "cpu_ms": 1078.125,
+            "private_ws": 51.19921875,
+            "peak_commit": 53.90234375
+          },
+          {
+            "ready_ms": 1120.9954,
+            "window_ms": 81.6127,
+            "cpu_ms": 1031.25,
+            "private_ws": 50.62109375,
+            "peak_commit": 51.4765625
+          }
+        ],
+        "Sketio Viewer v0.1.5": [
+          {
+            "ready_ms": 1290.9288,
+            "window_ms": 116.7151,
+            "cpu_ms": 1234.375,
+            "private_ws": 50.99609375,
+            "peak_commit": 53.94921875
+          },
+          {
+            "ready_ms": 1141.457,
+            "window_ms": 92.6547,
+            "cpu_ms": 1109.375,
+            "private_ws": 52.2265625,
+            "peak_commit": 53.03125
+          },
+          {
+            "ready_ms": 1074.9236,
+            "window_ms": 73.766,
+            "cpu_ms": 984.375,
+            "private_ws": 50.78125,
+            "peak_commit": 51.56640625
+          },
+          {
+            "ready_ms": 1080.4934,
+            "window_ms": 77.8444,
+            "cpu_ms": 984.375,
+            "private_ws": 51.15625,
+            "peak_commit": 54.1015625
+          },
+          {
+            "ready_ms": 978.248,
+            "window_ms": 82.3826,
+            "cpu_ms": 937.5,
+            "private_ws": 50.828125,
+            "peak_commit": 51.62109375
+          },
+          {
+            "ready_ms": 1057.6311,
+            "window_ms": 82.0138,
+            "cpu_ms": 1078.125,
+            "private_ws": 52.234375,
+            "peak_commit": 53.03515625
+          },
+          {
+            "ready_ms": 1022.1219,
+            "window_ms": 68.7932,
+            "cpu_ms": 984.375,
+            "private_ws": 50.80859375,
+            "peak_commit": 51.59765625
+          },
+          {
+            "ready_ms": 1009.2815,
+            "window_ms": 73.0537,
+            "cpu_ms": 1031.25,
+            "private_ws": 52.23046875,
+            "peak_commit": 53.0234375
+          },
+          {
+            "ready_ms": 1291.3737,
+            "window_ms": 85.3203,
+            "cpu_ms": 1078.125,
+            "private_ws": 51.41015625,
+            "peak_commit": 54.08984375
+          }
+        ]
+      }
+    },
+    "txt_edit_save": {
+      "4096": {
+        "Sketio Viewer v0.1.4": [
+          {
+            "ready_ms": 97.4356,
+            "window_ms": 59.7602,
+            "cpu_ms": 46.875,
+            "private_ws": 2.1015625,
+            "peak_commit": 2.73046875,
+            "edit_save_ms": 10.8768,
+            "edit_save_peak_commit": 2.78125
+          },
+          {
+            "ready_ms": 104.5218,
+            "window_ms": 60.6675,
+            "cpu_ms": 93.75,
+            "private_ws": 2.06640625,
+            "peak_commit": 2.6875,
+            "edit_save_ms": 12.646,
+            "edit_save_peak_commit": 2.734375
+          },
+          {
+            "ready_ms": 104.8549,
+            "window_ms": 68.4646,
+            "cpu_ms": 46.875,
+            "private_ws": 2.1015625,
+            "peak_commit": 2.7265625,
+            "edit_save_ms": 13.9791,
+            "edit_save_peak_commit": 2.79296875
+          },
+          {
+            "ready_ms": 142.8685,
+            "window_ms": 87.1882,
+            "cpu_ms": 93.75,
+            "private_ws": 2.0625,
+            "peak_commit": 2.68359375,
+            "edit_save_ms": 16.5616,
+            "edit_save_peak_commit": 2.73828125
+          },
+          {
+            "ready_ms": 131.7125,
+            "window_ms": 82.9452,
+            "cpu_ms": 93.75,
+            "private_ws": 2.0625,
+            "peak_commit": 2.68359375,
+            "edit_save_ms": 11.2407,
+            "edit_save_peak_commit": 2.73828125
+          },
+          {
+            "ready_ms": 119.35,
+            "window_ms": 74.1608,
+            "cpu_ms": 62.5,
+            "private_ws": 2.1015625,
+            "peak_commit": 2.75390625,
+            "edit_save_ms": 18.535,
+            "edit_save_peak_commit": 2.80078125
+          },
+          {
+            "ready_ms": 111.76,
+            "window_ms": 66.2003,
+            "cpu_ms": 93.75,
+            "private_ws": 2.046875,
+            "peak_commit": 2.67578125,
+            "edit_save_ms": 12.1196,
+            "edit_save_peak_commit": 2.72265625
+          },
+          {
+            "ready_ms": 114.0082,
+            "window_ms": 68.0737,
+            "cpu_ms": 93.75,
+            "private_ws": 2.0625,
+            "peak_commit": 2.6796875,
+            "edit_save_ms": 12.5644,
+            "edit_save_peak_commit": 2.7265625
+          },
+          {
+            "ready_ms": 95.0328,
+            "window_ms": 54.3884,
+            "cpu_ms": 93.75,
+            "private_ws": 2.07421875,
+            "peak_commit": 2.703125,
+            "edit_save_ms": 22.9634,
+            "edit_save_peak_commit": 2.7734375
+          }
+        ],
+        "Sketio Viewer v0.1.5": [
+          {
+            "ready_ms": 98.4427,
+            "window_ms": 59.8276,
+            "cpu_ms": 78.125,
+            "private_ws": 2.0625,
+            "peak_commit": 2.69140625,
+            "edit_save_ms": 14.0584,
+            "edit_save_peak_commit": 2.8359375
+          },
+          {
+            "ready_ms": 101.9118,
+            "window_ms": 60.6209,
+            "cpu_ms": 78.125,
+            "private_ws": 2.06640625,
+            "peak_commit": 2.6875,
+            "edit_save_ms": 14.8062,
+            "edit_save_peak_commit": 2.84765625
+          },
+          {
+            "ready_ms": 140.1379,
+            "window_ms": 78.878,
+            "cpu_ms": 62.5,
+            "private_ws": 2.0703125,
+            "peak_commit": 2.6953125,
+            "edit_save_ms": 13.3528,
+            "edit_save_peak_commit": 2.85546875
+          },
+          {
+            "ready_ms": 167.8439,
+            "window_ms": 102.0141,
+            "cpu_ms": 93.75,
+            "private_ws": 2.08203125,
+            "peak_commit": 2.70703125,
+            "edit_save_ms": 16.6597,
+            "edit_save_peak_commit": 2.8671875
+          },
+          {
+            "ready_ms": 114.5744,
+            "window_ms": 71.0768,
+            "cpu_ms": 125.0,
+            "private_ws": 2.06640625,
+            "peak_commit": 2.68359375,
+            "edit_save_ms": 15.9349,
+            "edit_save_peak_commit": 2.84765625
+          },
+          {
+            "ready_ms": 124.1974,
+            "window_ms": 74.0035,
+            "cpu_ms": 93.75,
+            "private_ws": 2.0625,
+            "peak_commit": 2.69140625,
+            "edit_save_ms": 16.244,
+            "edit_save_peak_commit": 2.8515625
+          },
+          {
+            "ready_ms": 115.7461,
+            "window_ms": 72.1195,
+            "cpu_ms": 109.375,
+            "private_ws": 2.0546875,
+            "peak_commit": 2.68359375,
+            "edit_save_ms": 14.6053,
+            "edit_save_peak_commit": 2.84375
+          },
+          {
+            "ready_ms": 113.8475,
+            "window_ms": 73.3311,
+            "cpu_ms": 93.75,
+            "private_ws": 2.0625,
+            "peak_commit": 2.6796875,
+            "edit_save_ms": 16.5996,
+            "edit_save_peak_commit": 2.84765625
+          },
+          {
+            "ready_ms": 99.9565,
+            "window_ms": 61.3712,
+            "cpu_ms": 78.125,
+            "private_ws": 2.0546875,
+            "peak_commit": 2.6875,
+            "edit_save_ms": 16.5522,
+            "edit_save_peak_commit": 2.84765625
+          }
+        ]
+      },
+      "4194304": {
+        "Sketio Viewer v0.1.4": [
+          {
+            "ready_ms": 347.4127,
+            "window_ms": 79.2133,
+            "cpu_ms": 281.25,
+            "private_ws": 14.046875,
+            "peak_commit": 14.98828125,
+            "edit_save_ms": 169.8013,
+            "edit_save_peak_commit": 53.35546875
+          },
+          {
+            "ready_ms": 404.1665,
+            "window_ms": 77.7037,
+            "cpu_ms": 359.375,
+            "private_ws": 14.4453125,
+            "peak_commit": 15.09375,
+            "edit_save_ms": 128.5848,
+            "edit_save_peak_commit": 53.390625
+          },
+          {
+            "ready_ms": 336.9919,
+            "window_ms": 76.524,
+            "cpu_ms": 281.25,
+            "private_ws": 14.55859375,
+            "peak_commit": 15.25,
+            "edit_save_ms": 92.4676,
+            "edit_save_peak_commit": 53.39453125
+          },
+          {
+            "ready_ms": 415.8326,
+            "window_ms": 91.3702,
+            "cpu_ms": 359.375,
+            "private_ws": 15.01953125,
+            "peak_commit": 15.66796875,
+            "edit_save_ms": 137.8188,
+            "edit_save_peak_commit": 53.359375
+          },
+          {
+            "ready_ms": 357.4431,
+            "window_ms": 75.9531,
+            "cpu_ms": 328.125,
+            "private_ws": 15.015625,
+            "peak_commit": 15.6796875,
+            "edit_save_ms": 110.8579,
+            "edit_save_peak_commit": 53.46484375
+          },
+          {
+            "ready_ms": 453.4337,
+            "window_ms": 81.7257,
+            "cpu_ms": 390.625,
+            "private_ws": 14.97265625,
+            "peak_commit": 15.62890625,
+            "edit_save_ms": 97.1845,
+            "edit_save_peak_commit": 53.359375
+          },
+          {
+            "ready_ms": 364.824,
+            "window_ms": 91.661,
+            "cpu_ms": 328.125,
+            "private_ws": 14.79296875,
+            "peak_commit": 15.4453125,
+            "edit_save_ms": 204.1078,
+            "edit_save_peak_commit": 53.37890625
+          },
+          {
+            "ready_ms": 386.2157,
+            "window_ms": 81.4187,
+            "cpu_ms": 343.75,
+            "private_ws": 14.515625,
+            "peak_commit": 15.296875,
+            "edit_save_ms": 113.9545,
+            "edit_save_peak_commit": 53.4453125
+          },
+          {
+            "ready_ms": 391.3597,
+            "window_ms": 81.7736,
+            "cpu_ms": 343.75,
+            "private_ws": 15.015625,
+            "peak_commit": 15.6640625,
+            "edit_save_ms": 112.6883,
+            "edit_save_peak_commit": 53.40234375
+          }
+        ],
+        "Sketio Viewer v0.1.5": [
+          {
+            "ready_ms": 378.9729,
+            "window_ms": 68.5016,
+            "cpu_ms": 328.125,
+            "private_ws": 14.85546875,
+            "peak_commit": 15.515625,
+            "edit_save_ms": 158.6529,
+            "edit_save_peak_commit": 36.66796875
+          },
+          {
+            "ready_ms": 334.0883,
+            "window_ms": 72.386,
+            "cpu_ms": 312.5,
+            "private_ws": 14.0625,
+            "peak_commit": 14.921875,
+            "edit_save_ms": 206.6943,
+            "edit_save_peak_commit": 37.30078125
+          },
+          {
+            "ready_ms": 334.0727,
+            "window_ms": 72.6234,
+            "cpu_ms": 328.125,
+            "private_ws": 14.0859375,
+            "peak_commit": 14.984375,
+            "edit_save_ms": 73.6488,
+            "edit_save_peak_commit": 37.38671875
+          },
+          {
+            "ready_ms": 318.4528,
+            "window_ms": 65.3806,
+            "cpu_ms": 296.875,
+            "private_ws": 14.39453125,
+            "peak_commit": 15.08203125,
+            "edit_save_ms": 85.8095,
+            "edit_save_peak_commit": 37.3984375
+          },
+          {
+            "ready_ms": 318.1846,
+            "window_ms": 66.2381,
+            "cpu_ms": 296.875,
+            "private_ws": 14.46875,
+            "peak_commit": 15.22265625,
+            "edit_save_ms": 80.8193,
+            "edit_save_peak_commit": 37.37890625
+          },
+          {
+            "ready_ms": 336.4311,
+            "window_ms": 75.9909,
+            "cpu_ms": 296.875,
+            "private_ws": 15.01171875,
+            "peak_commit": 15.66015625,
+            "edit_save_ms": 84.2987,
+            "edit_save_peak_commit": 37.39453125
+          },
+          {
+            "ready_ms": 594.0537,
+            "window_ms": 146.4586,
+            "cpu_ms": 437.5,
+            "private_ws": 14.9765625,
+            "peak_commit": 15.625,
+            "edit_save_ms": 88.9745,
+            "edit_save_peak_commit": 37.38671875
+          },
+          {
+            "ready_ms": 486.6958,
+            "window_ms": 90.5271,
+            "cpu_ms": 421.875,
+            "private_ws": 15.01953125,
+            "peak_commit": 15.68359375,
+            "edit_save_ms": 80.5387,
+            "edit_save_peak_commit": 37.41796875
+          },
+          {
+            "ready_ms": 390.2051,
+            "window_ms": 82.9199,
+            "cpu_ms": 359.375,
+            "private_ws": 15.015625,
+            "peak_commit": 15.66796875,
+            "edit_save_ms": 81.5376,
+            "edit_save_peak_commit": 37.41796875
+          }
+        ]
+      },
+      "16777216": {
+        "Sketio Viewer v0.1.4": [
+          {
+            "ready_ms": 1656.8639,
+            "window_ms": 137.4411,
+            "cpu_ms": 1296.875,
+            "private_ws": 50.6875,
+            "peak_commit": 51.46484375,
+            "edit_save_ms": 2690.1869,
+            "edit_save_peak_commit": 197.19140625
+          },
+          {
+            "ready_ms": 1088.4214,
+            "window_ms": 78.2852,
+            "cpu_ms": 1125.0,
+            "private_ws": 52.03515625,
+            "peak_commit": 52.83984375,
+            "edit_save_ms": 3543.5258,
+            "edit_save_peak_commit": 197.35546875
+          },
+          {
+            "ready_ms": 1056.5109,
+            "window_ms": 100.7187,
+            "cpu_ms": 1015.625,
+            "private_ws": 51.26171875,
+            "peak_commit": 52.16015625,
+            "edit_save_ms": 2900.7244,
+            "edit_save_peak_commit": 197.91015625
+          },
+          {
+            "ready_ms": 2082.763,
+            "window_ms": 676.4769,
+            "cpu_ms": 1468.75,
+            "private_ws": 51.4140625,
+            "peak_commit": 53.90234375,
+            "edit_save_ms": 3035.8408,
+            "edit_save_peak_commit": 197.03515625
+          },
+          {
+            "ready_ms": 1760.2757,
+            "window_ms": 153.2954,
+            "cpu_ms": 1406.25,
+            "private_ws": 52.0,
+            "peak_commit": 52.80078125,
+            "edit_save_ms": 6898.3171,
+            "edit_save_peak_commit": 197.2421875
+          },
+          {
+            "ready_ms": 1675.0216,
+            "window_ms": 201.1297,
+            "cpu_ms": 1343.75,
+            "private_ws": 52.3984375,
+            "peak_commit": 53.90625,
+            "edit_save_ms": 591.6421,
+            "edit_save_peak_commit": 197.01953125
+          },
+          {
+            "ready_ms": 1825.8269,
+            "window_ms": 198.0902,
+            "cpu_ms": 1453.125,
+            "private_ws": 50.64453125,
+            "peak_commit": 51.49609375,
+            "edit_save_ms": 539.5684,
+            "edit_save_peak_commit": 196.90234375
+          },
+          {
+            "ready_ms": 1243.9713,
+            "window_ms": 118.5323,
+            "cpu_ms": 1218.75,
+            "private_ws": 51.546875,
+            "peak_commit": 53.87890625,
+            "edit_save_ms": 419.4226,
+            "edit_save_peak_commit": 197.48828125
+          },
+          {
+            "ready_ms": 1416.1545,
+            "window_ms": 106.4976,
+            "cpu_ms": 1203.125,
+            "private_ws": 51.41796875,
+            "peak_commit": 53.81640625,
+            "edit_save_ms": 438.3453,
+            "edit_save_peak_commit": 197.3046875
+          },
+          {
+            "ready_ms": 1668.6667,
+            "window_ms": 166.3255,
+            "cpu_ms": 1312.5,
+            "private_ws": 52.046875,
+            "peak_commit": 52.84765625,
+            "edit_save_ms": 496.0956,
+            "edit_save_peak_commit": 196.6796875
+          },
+          {
+            "ready_ms": 1719.1914,
+            "window_ms": 120.4486,
+            "cpu_ms": 1546.875,
+            "private_ws": 51.62109375,
+            "peak_commit": 54.03125,
+            "edit_save_ms": 450.8778,
+            "edit_save_peak_commit": 196.92578125
+          },
+          {
+            "ready_ms": 1200.1962,
+            "window_ms": 144.2567,
+            "cpu_ms": 1140.625,
+            "private_ws": 51.3125,
+            "peak_commit": 52.13671875,
+            "edit_save_ms": 416.0101,
+            "edit_save_peak_commit": 197.16796875
+          },
+          {
+            "ready_ms": 1389.2763,
+            "window_ms": 135.5845,
+            "cpu_ms": 1218.75,
+            "private_ws": 52.03515625,
+            "peak_commit": 52.83203125,
+            "edit_save_ms": 441.0511,
+            "edit_save_peak_commit": 197.32421875
+          },
+          {
+            "ready_ms": 1134.8226,
+            "window_ms": 106.0084,
+            "cpu_ms": 1109.375,
+            "private_ws": 51.42578125,
+            "peak_commit": 53.85546875,
+            "edit_save_ms": 391.7767,
+            "edit_save_peak_commit": 197.6484375
+          },
+          {
+            "ready_ms": 1563.4607,
+            "window_ms": 104.0131,
+            "cpu_ms": 1265.625,
+            "private_ws": 52.0625,
+            "peak_commit": 52.85546875,
+            "edit_save_ms": 834.7142,
+            "edit_save_peak_commit": 196.4140625
+          },
+          {
+            "ready_ms": 1680.6014,
+            "window_ms": 187.8946,
+            "cpu_ms": 1281.25,
+            "private_ws": 52.00390625,
+            "peak_commit": 52.8828125,
+            "edit_save_ms": 437.6144,
+            "edit_save_peak_commit": 197.2109375
+          },
+          {
+            "ready_ms": 1421.1079,
+            "window_ms": 135.6884,
+            "cpu_ms": 1265.625,
+            "private_ws": 51.98828125,
+            "peak_commit": 52.796875,
+            "edit_save_ms": 542.2835,
+            "edit_save_peak_commit": 196.5625
+          },
+          {
+            "ready_ms": 1589.6988,
+            "window_ms": 113.919,
+            "cpu_ms": 1390.625,
+            "private_ws": 51.52734375,
+            "peak_commit": 53.85546875,
+            "edit_save_ms": 526.8201,
+            "edit_save_peak_commit": 196.859375
+          }
+        ],
+        "Sketio Viewer v0.1.5": [
+          {
+            "ready_ms": 1636.6067,
+            "window_ms": 123.844,
+            "cpu_ms": 1312.5,
+            "private_ws": 51.1953125,
+            "peak_commit": 53.84375,
+            "edit_save_ms": 5558.9327,
+            "edit_save_peak_commit": 131.85546875
+          },
+          {
+            "ready_ms": 1274.4114,
+            "window_ms": 134.5924,
+            "cpu_ms": 1156.25,
+            "private_ws": 51.41796875,
+            "peak_commit": 53.8671875,
+            "edit_save_ms": 4083.0985,
+            "edit_save_peak_commit": 132.3671875
+          },
+          {
+            "ready_ms": 1009.0888,
+            "window_ms": 84.7696,
+            "cpu_ms": 1046.875,
+            "private_ws": 52.03515625,
+            "peak_commit": 52.84375,
+            "edit_save_ms": 4255.0275,
+            "edit_save_peak_commit": 132.71484375
+          },
+          {
+            "ready_ms": 1312.3632,
+            "window_ms": 125.719,
+            "cpu_ms": 1203.125,
+            "private_ws": 50.69921875,
+            "peak_commit": 51.48046875,
+            "edit_save_ms": 4094.1676,
+            "edit_save_peak_commit": 131.78125
+          },
+          {
+            "ready_ms": 1586.809,
+            "window_ms": 143.5241,
+            "cpu_ms": 1343.75,
+            "private_ws": 50.6953125,
+            "peak_commit": 51.4765625,
+            "edit_save_ms": 314.964,
+            "edit_save_peak_commit": 131.83203125
+          },
+          {
+            "ready_ms": 1268.4212,
+            "window_ms": 113.2144,
+            "cpu_ms": 1140.625,
+            "private_ws": 52.02734375,
+            "peak_commit": 52.8359375,
+            "edit_save_ms": 327.6675,
+            "edit_save_peak_commit": 131.671875
+          },
+          {
+            "ready_ms": 1780.4488,
+            "window_ms": 174.28,
+            "cpu_ms": 1500.0,
+            "private_ws": 51.4453125,
+            "peak_commit": 53.88671875,
+            "edit_save_ms": 307.0936,
+            "edit_save_peak_commit": 131.95703125
+          },
+          {
+            "ready_ms": 1258.8797,
+            "window_ms": 104.7857,
+            "cpu_ms": 1156.25,
+            "private_ws": 51.14453125,
+            "peak_commit": 53.87109375,
+            "edit_save_ms": 316.258,
+            "edit_save_peak_commit": 132.4296875
+          },
+          {
+            "ready_ms": 1250.1108,
+            "window_ms": 112.093,
+            "cpu_ms": 1171.875,
+            "private_ws": 51.98828125,
+            "peak_commit": 52.87109375,
+            "edit_save_ms": 257.0356,
+            "edit_save_peak_commit": 132.28515625
+          },
+          {
+            "ready_ms": 1069.0885,
+            "window_ms": 99.1735,
+            "cpu_ms": 1031.25,
+            "private_ws": 50.68359375,
+            "peak_commit": 51.4765625,
+            "edit_save_ms": 252.2026,
+            "edit_save_peak_commit": 132.37109375
+          },
+          {
+            "ready_ms": 1029.0585,
+            "window_ms": 87.8922,
+            "cpu_ms": 984.375,
+            "private_ws": 50.6875,
+            "peak_commit": 51.48046875,
+            "edit_save_ms": 245.5209,
+            "edit_save_peak_commit": 132.40234375
+          },
+          {
+            "ready_ms": 1400.237,
+            "window_ms": 127.0774,
+            "cpu_ms": 1265.625,
+            "private_ws": 50.61328125,
+            "peak_commit": 51.47265625,
+            "edit_save_ms": 300.0515,
+            "edit_save_peak_commit": 131.96484375
+          },
+          {
+            "ready_ms": 1495.3916,
+            "window_ms": 103.7476,
+            "cpu_ms": 1328.125,
+            "private_ws": 51.99609375,
+            "peak_commit": 52.796875,
+            "edit_save_ms": 364.5803,
+            "edit_save_peak_commit": 131.80859375
+          },
+          {
+            "ready_ms": 1392.3581,
+            "window_ms": 124.738,
+            "cpu_ms": 1218.75,
+            "private_ws": 52.03125,
+            "peak_commit": 52.828125,
+            "edit_save_ms": 260.9478,
+            "edit_save_peak_commit": 132.35546875
+          },
+          {
+            "ready_ms": 1135.1893,
+            "window_ms": 94.7074,
+            "cpu_ms": 1078.125,
+            "private_ws": 50.69140625,
+            "peak_commit": 51.46484375,
+            "edit_save_ms": 279.5719,
+            "edit_save_peak_commit": 131.98828125
+          },
+          {
+            "ready_ms": 1144.2724,
+            "window_ms": 107.4975,
+            "cpu_ms": 968.75,
+            "private_ws": 50.68359375,
+            "peak_commit": 51.46875,
+            "edit_save_ms": 301.9376,
+            "edit_save_peak_commit": 132.26171875
+          },
+          {
+            "ready_ms": 1229.2935,
+            "window_ms": 90.4633,
+            "cpu_ms": 1031.25,
+            "private_ws": 50.69140625,
+            "peak_commit": 51.48046875,
+            "edit_save_ms": 347.7975,
+            "edit_save_peak_commit": 131.86328125
+          },
+          {
+            "ready_ms": 1321.2067,
+            "window_ms": 81.3761,
+            "cpu_ms": 1187.5,
+            "private_ws": 51.23828125,
+            "peak_commit": 53.86328125,
+            "edit_save_ms": 264.4326,
+            "edit_save_peak_commit": 132.30859375
+          }
+        ]
+      }
+    },
+    "markdown_open": {
+      "65536": {
+        "Sketio Viewer v0.1.4": [
+          {
+            "ready_ms": 187.3353,
+            "window_ms": 91.9727,
+            "cpu_ms": 140.625,
+            "private_ws": 3.10546875,
+            "peak_commit": 3.953125
+          },
+          {
+            "ready_ms": 176.201,
+            "window_ms": 85.386,
+            "cpu_ms": 125.0,
+            "private_ws": 3.234375,
+            "peak_commit": 4.03125
+          },
+          {
+            "ready_ms": 154.4501,
+            "window_ms": 61.8245,
+            "cpu_ms": 109.375,
+            "private_ws": 3.07421875,
+            "peak_commit": 3.921875
+          },
+          {
+            "ready_ms": 158.5789,
+            "window_ms": 65.5188,
+            "cpu_ms": 156.25,
+            "private_ws": 3.2421875,
+            "peak_commit": 4.03125
+          },
+          {
+            "ready_ms": 188.3531,
+            "window_ms": 84.971,
+            "cpu_ms": 140.625,
+            "private_ws": 3.08984375,
+            "peak_commit": 3.92578125
+          },
+          {
+            "ready_ms": 201.6442,
+            "window_ms": 68.9102,
+            "cpu_ms": 156.25,
+            "private_ws": 3.2421875,
+            "peak_commit": 4.03515625
+          },
+          {
+            "ready_ms": 763.7622,
+            "window_ms": 113.9758,
+            "cpu_ms": 265.625,
+            "private_ws": 3.296875,
+            "peak_commit": 4.01953125
+          }
+        ],
+        "Sketio Viewer v0.1.5": [
+          {
+            "ready_ms": 180.6705,
+            "window_ms": 68.9852,
+            "cpu_ms": 187.5,
+            "private_ws": 3.296875,
+            "peak_commit": 4.015625
+          },
+          {
+            "ready_ms": 149.9688,
+            "window_ms": 60.8226,
+            "cpu_ms": 125.0,
+            "private_ws": 3.13671875,
+            "peak_commit": 4.015625
+          },
+          {
+            "ready_ms": 208.2769,
+            "window_ms": 99.7976,
+            "cpu_ms": 140.625,
+            "private_ws": 3.28125,
+            "peak_commit": 4.00390625
+          },
+          {
+            "ready_ms": 201.8874,
+            "window_ms": 81.1394,
+            "cpu_ms": 156.25,
+            "private_ws": 3.22265625,
+            "peak_commit": 4.0234375
+          },
+          {
+            "ready_ms": 154.6752,
+            "window_ms": 67.3607,
+            "cpu_ms": 93.75,
+            "private_ws": 3.21484375,
+            "peak_commit": 4.01953125
+          },
+          {
+            "ready_ms": 219.5348,
+            "window_ms": 90.8232,
+            "cpu_ms": 140.625,
+            "private_ws": 3.2890625,
+            "peak_commit": 4.015625
+          },
+          {
+            "ready_ms": 237.0211,
+            "window_ms": 125.1003,
+            "cpu_ms": 156.25,
+            "private_ws": 3.1953125,
+            "peak_commit": 4.1015625
+          }
+        ]
+      },
+      "262144": {
+        "Sketio Viewer v0.1.4": [
+          {
+            "ready_ms": 323.86,
+            "window_ms": 85.7233,
+            "cpu_ms": 281.25,
+            "private_ws": 5.83984375,
+            "peak_commit": 7.765625
+          },
+          {
+            "ready_ms": 282.7821,
+            "window_ms": 62.2441,
+            "cpu_ms": 250.0,
+            "private_ws": 5.66015625,
+            "peak_commit": 7.58203125
+          },
+          {
+            "ready_ms": 294.2362,
+            "window_ms": 69.7218,
+            "cpu_ms": 265.625,
+            "private_ws": 5.65234375,
+            "peak_commit": 7.5234375
+          },
+          {
+            "ready_ms": 273.3459,
+            "window_ms": 61.66,
+            "cpu_ms": 265.625,
+            "private_ws": 5.921875,
+            "peak_commit": 7.72265625
+          },
+          {
+            "ready_ms": 306.0868,
+            "window_ms": 58.3001,
+            "cpu_ms": 296.875,
+            "private_ws": 5.90234375,
+            "peak_commit": 7.6171875
+          },
+          {
+            "ready_ms": 330.1061,
+            "window_ms": 89.3041,
+            "cpu_ms": 265.625,
+            "private_ws": 5.6796875,
+            "peak_commit": 7.7109375
+          },
+          {
+            "ready_ms": 340.091,
+            "window_ms": 85.5112,
+            "cpu_ms": 281.25,
+            "private_ws": 5.66015625,
+            "peak_commit": 7.59375
+          }
+        ],
+        "Sketio Viewer v0.1.5": [
+          {
+            "ready_ms": 326.8291,
+            "window_ms": 86.8214,
+            "cpu_ms": 312.5,
+            "private_ws": 5.7578125,
+            "peak_commit": 7.875
+          },
+          {
+            "ready_ms": 301.1393,
+            "window_ms": 84.332,
+            "cpu_ms": 234.375,
+            "private_ws": 5.64453125,
+            "peak_commit": 7.73828125
+          },
+          {
+            "ready_ms": 337.8047,
+            "window_ms": 82.1563,
+            "cpu_ms": 312.5,
+            "private_ws": 5.90234375,
+            "peak_commit": 7.98046875
+          },
+          {
+            "ready_ms": 267.5375,
+            "window_ms": 66.2781,
+            "cpu_ms": 203.125,
+            "private_ws": 5.71875,
+            "peak_commit": 7.609375
+          },
+          {
+            "ready_ms": 312.3065,
+            "window_ms": 75.6856,
+            "cpu_ms": 296.875,
+            "private_ws": 5.76953125,
+            "peak_commit": 7.79296875
+          },
+          {
+            "ready_ms": 294.7036,
+            "window_ms": 80.4197,
+            "cpu_ms": 234.375,
+            "private_ws": 5.75390625,
+            "peak_commit": 7.78125
+          },
+          {
+            "ready_ms": 269.4053,
+            "window_ms": 67.7901,
+            "cpu_ms": 281.25,
+            "private_ws": 5.6640625,
+            "peak_commit": 7.76953125
+          }
+        ]
+      }
+    }
+  }
+}

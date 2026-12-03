@@ -429,6 +429,21 @@ pub fn lines(source: &str) -> Vec<Line> {
                 }
             }
 
+            let block = blocks.remove(&byte).unwrap_or_default();
+            if overlapping.is_empty() {
+                let end = start + utf16_len(text);
+                let line = Line {
+                    text: text.into(),
+                    start,
+                    end,
+                    runs: Vec::new(),
+                    block,
+                };
+                byte = end_byte + 1;
+                start = end + 1;
+                return line;
+            }
+
             boundaries.clear();
             boundaries.extend([byte, end_byte]);
             for (range, _) in &overlapping {
@@ -442,7 +457,7 @@ pub fn lines(source: &str) -> Vec<Line> {
             active.clear();
             for part in boundaries.windows(2) {
                 let at = part[0];
-                let width = source[at..part[1]].encode_utf16().count() as i32;
+                let width = utf16_len(&source[at..part[1]]);
                 active.retain(|(range, _)| range.end > at);
                 while next_span.peek().is_some_and(|(range, _)| range.start <= at) {
                     if let Some(span) = next_span.next().filter(|(range, _)| range.end > at) {
@@ -470,13 +485,21 @@ pub fn lines(source: &str) -> Vec<Line> {
                 start,
                 end,
                 runs,
-                block: blocks.remove(&byte).unwrap_or_default(),
+                block,
             };
             byte = end_byte + 1;
             start = end + 1;
             line
         })
         .collect()
+}
+
+fn utf16_len(text: &str) -> i32 {
+    if text.is_ascii() {
+        text.len() as i32
+    } else {
+        text.encode_utf16().count() as i32
+    }
 }
 
 fn physical_lines(source: &str, start: usize, end: usize) -> impl Iterator<Item = usize> + '_ {

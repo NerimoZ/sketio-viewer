@@ -337,7 +337,7 @@ checksum = "d2f8bec09ae8fae0f4f265a4559a9334be3929d8504e9b536df0a41302bd1733"
 
 [[package]]
 name = "sketio-viewer"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "embed-resource",
  "html5gum",
