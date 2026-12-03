@@ -13,8 +13,6 @@
 
 ![Executable sizes for Sketio Viewer, Windows Notepad, and NeNe Nib.](docs/readme/disk-v0.1.1.png)
 
-![Live Markdown, restored tabs, and offline editing in native Windows RichEdit.](docs/readme/features.png)
-
 <details>
 <summary>Benchmark data and method</summary>
 
