@@ -249,19 +249,30 @@ fn incremental_search_respects_wrap_and_escape_restores_the_search_field() {
     command(108);
     assert_eq!(send(editor, EM_GETSEL, 0, 0), 4 << 16);
 
+    let thread = unsafe { GetWindowThreadProcessId(window, ptr::null_mut()) };
+    let focused = || {
+        let mut state: GUITHREADINFO = unsafe { std::mem::zeroed() };
+        state.cbSize = size_of::<GUITHREADINFO>() as u32;
+        assert_ne!(unsafe { GetGUIThreadInfo(thread, &mut state) }, 0);
+        state.hwndFocus
+    };
+    wait_for("the search field never received keyboard focus", || {
+        focused() == query
+    });
     send(window, WM_APP + 1, 0, 0); // File menu
     let menu = unsafe { GetLastActivePopup(window) };
     assert_ne!(menu, window);
+    wait_for("the open menu never received keyboard focus", || {
+        focused() == menu
+    });
     assert_ne!(unsafe { PostMessageW(menu, WM_KEYDOWN, 27, 1) }, 0);
     wait_for(
         "Escape left the menu open",
         || unsafe { IsWindow(menu) } == 0,
     );
-    let thread = unsafe { GetWindowThreadProcessId(window, ptr::null_mut()) };
-    let mut state: GUITHREADINFO = unsafe { std::mem::zeroed() };
-    state.cbSize = size_of::<GUITHREADINFO>() as u32;
-    assert_ne!(unsafe { GetGUIThreadInfo(thread, &mut state) }, 0);
-    assert_eq!(state.hwndFocus, query);
+    wait_for("Escape did not return focus to the search field", || {
+        focused() == query
+    });
 }
 
 fn editor_text(editor: HWND) -> String {
