@@ -559,6 +559,7 @@ fn run() -> io::Result<()> {
                 if message.hwnd == app.controls.document
                     && matches!(message.message, WM_KEYDOWN | WM_CHAR)
                 {
+                    app.scroll_motion = None;
                     app.apply_pending_markdown();
                 }
                 app.editable() && message.hwnd == app.controls.document
@@ -1387,7 +1388,30 @@ impl App {
     fn sync_scroll(&mut self) {
         let control = self.controls.document;
         let mut metrics = ScrollMetrics::read(control);
-        if let Some(limit) = self.scroll_limit {
+        if self.editable() {
+            // The native thumb stops at the last full page. RichEdit can still scroll
+            // the text farther, so track the actual pixel position in the editor.
+            let offset = rich_edit::position(control).y;
+            if metrics.viewport > 0 {
+                metrics.range = metrics.range.saturating_add(metrics.viewport / 2);
+            } else {
+                // RichEdit hides its scrollbar when the document fits. Allow the
+                // same breathing room if the final line is in the lower half.
+                let mut client = rect(0, 0, 0, 0);
+                unsafe { GetClientRect(control, &mut client) };
+                metrics.viewport = client.bottom;
+                let bottom = POINT {
+                    x: 0,
+                    y: client.bottom.saturating_sub(1),
+                };
+                metrics.range = rich_edit::char_at(control, bottom)
+                    .and_then(|index| rich_edit::char_position(control, index))
+                    .map_or(0, |p| {
+                        (offset.saturating_add(p.y) - client.bottom / 2).max(0)
+                    });
+            }
+            metrics.offset = offset.clamp(0, metrics.range);
+        } else if let Some(limit) = self.scroll_limit {
             if metrics.offset > limit {
                 let position = rich_edit::position(control);
                 rich_edit::set_position(
@@ -1448,7 +1472,7 @@ impl App {
     }
 
     fn measure_scroll_extent(&mut self) {
-        if self.measured_scroll || self.scroll.range == 0 {
+        if self.editable() || self.measured_scroll || self.scroll.range == 0 {
             return;
         }
         let control = self.controls.document;
@@ -1711,7 +1735,12 @@ impl App {
                 .then(|| live_markdown::line_at(&self.live_lines, selection.end));
             let palette = self.palette();
             let styled = self.live_lines.iter().any(live_markdown::Line::formatted)
-                && rich_edit::new_styled_text(reader, &self.live_document_rtf(), palette).is_ok();
+                && rich_edit::new_styled_text(
+                    reader,
+                    &self.live_document_rtf(live_rtf::ImportTarget::Document),
+                    palette,
+                )
+                .is_ok();
             if !styled {
                 rich_edit::new_text(reader, source, palette);
             }
@@ -1897,6 +1926,7 @@ impl App {
     }
 
     fn queue_edit(&mut self) {
+        self.scroll_motion = None;
         self.edit_pending = true;
         unsafe { SetTimer(self.window, EDIT_TIMER, 160, None) };
     }
@@ -1929,13 +1959,14 @@ impl App {
         self.sync_scroll();
     }
 
-    fn live_document_rtf(&self) -> String {
+    fn live_document_rtf(&self, target: live_rtf::ImportTarget) -> String {
         let reader = self.controls.document;
         let dc = unsafe { GetDC(reader) };
         let rtf = live_rtf::render(
             &self.live_lines,
             self.active_line,
             self.palette(),
+            target,
             |line, raw| self.live_paragraph(line, raw, dc),
         );
         if !dc.is_null() {
@@ -1965,7 +1996,7 @@ impl App {
         let position = rich_edit::position(reader);
         let anchor = self.line_style_anchor();
         let palette = self.palette();
-        let rtf = self.live_document_rtf();
+        let rtf = self.live_document_rtf(live_rtf::ImportTarget::Selection);
         unsafe { SendMessageW(reader, WM_SETREDRAW, 0, 0) };
         let result = rich_edit::restyle_rtf(reader, &rtf);
         if result.is_ok() {
@@ -3259,12 +3290,14 @@ fn load_available_tab(
 
 fn read_recent_document(directory: Option<&Path>) -> Option<PathBuf> {
     let bytes = fs::read(directory?.join("last-document.dat")).ok()?;
-    if bytes.is_empty() || bytes.len() > 65_536 || bytes.len() % 2 != 0 {
+    let (pairs, remainder) = bytes.as_chunks::<2>();
+    if bytes.is_empty() || bytes.len() > 65_536 || !remainder.is_empty() {
         return None;
     }
-    let path = bytes
-        .chunks_exact(2)
-        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+    let path = pairs
+        .iter()
+        .copied()
+        .map(u16::from_le_bytes)
         .collect::<Vec<_>>();
     Some(PathBuf::from(std::ffi::OsString::from_wide(&path)))
 }

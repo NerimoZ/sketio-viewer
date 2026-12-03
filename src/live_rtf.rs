@@ -94,10 +94,16 @@ pub struct Paragraph {
     pub collapsed: bool,
 }
 
+pub enum ImportTarget {
+    Document,
+    Selection,
+}
+
 pub fn render(
     lines: &[Line],
     active: Option<usize>,
     palette: Palette,
+    target: ImportTarget,
     mut paragraph: impl FnMut(&Line, bool) -> Paragraph,
 ) -> String {
     text_tools::with_font(|font| {
@@ -139,6 +145,10 @@ pub fn render(
             if index + 1 < lines.len() {
                 output.push_str("\\par\n");
             }
+        }
+        // Full-document import consumes the final paragraph marker. Selection import keeps it.
+        if matches!(target, ImportTarget::Document) {
+            output.push_str(r"\par");
         }
         output.push('}');
         output

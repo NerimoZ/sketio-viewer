@@ -756,9 +756,18 @@ mod tests {
     use super::*;
     use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP};
 
+    // The viewer owns its RichEdit windows on a single UI thread. Concurrent
+    // windows on Rust test threads interfere with native layout and undo.
+    fn native_ui() -> std::sync::MutexGuard<'static, ()> {
+        static UI: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let guard = UI.lock().unwrap_or_else(|error| error.into_inner());
+        load_control().unwrap();
+        guard
+    }
+
     #[test]
     fn large_plain_text_stream_preserves_unicode_line_breaks_and_undo() {
-        load_control().unwrap();
+        let _ui = native_ui();
         let control = unsafe {
             CreateWindowExW(
                 0,
@@ -831,7 +840,7 @@ mod tests {
             rtf::{Theme, render},
         };
 
-        load_control().unwrap();
+        let _ui = native_ui();
         let control = unsafe {
             CreateWindowExW(
                 0,
@@ -939,8 +948,49 @@ mod tests {
     }
 
     #[test]
+    fn formatted_markdown_preserves_trailing_newlines_on_open_and_restyle() {
+        let _ui = native_ui();
+        let control = unsafe {
+            CreateWindowExW(
+                0,
+                wide(CLASS).as_ptr(),
+                ptr::null(),
+                WS_POPUP | STYLE,
+                0,
+                0,
+                350,
+                200,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null(),
+            )
+        };
+        assert!(!control.is_null());
+        read_only(control, false);
+        let palette = Palette::new(false);
+        for ending in ["", "\n", "\n\n"] {
+            let expected = format!("# Heading\n**bold** 🦀{ending}");
+            let lines = crate::live_markdown::lines(&expected);
+            let render = |target| {
+                live_rtf::render(&lines, None, palette, target, |_, _| live_rtf::Paragraph {
+                    indent: 0,
+                    height: 0,
+                    padding: 0,
+                    collapsed: false,
+                })
+            };
+            new_styled_text(control, &render(live_rtf::ImportTarget::Document), palette).unwrap();
+            assert_eq!(source(control), expected, "opening a document");
+            restyle_rtf(control, &render(live_rtf::ImportTarget::Selection)).unwrap();
+            assert_eq!(source(control), expected, "restyling a selection");
+        }
+        unsafe { DestroyWindow(control) };
+    }
+
+    #[test]
     fn bulk_restyle_preserves_text_and_native_undo() {
-        load_control().unwrap();
+        let _ui = native_ui();
         let control = unsafe {
             CreateWindowExW(
                 0,
@@ -986,7 +1036,7 @@ mod tests {
 
     #[test]
     fn live_formatting_keeps_hidden_source_and_does_not_add_an_undo_action() {
-        load_control().unwrap();
+        let _ui = native_ui();
         let control = unsafe {
             CreateWindowExW(
                 0,
