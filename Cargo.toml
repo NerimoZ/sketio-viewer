@@ -3,6 +3,7 @@ name = "sketio-viewer"
 version = "0.1.5"
 edition = "2024"
 publish = false
+license = "MIT"
 
 [dependencies]
 html5gum = { version = "0.8", default-features = false }

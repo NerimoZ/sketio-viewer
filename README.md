@@ -111,3 +111,7 @@ pwsh -File .\installer\build.ps1
 ```
 
 </details>
+
+## License
+
+The Viewer source code uses the [MIT license](LICENSE). See the [Sketio branding rules](BRANDING.md) for the name, logo, and icons, and the [third-party notices](THIRD_PARTY_NOTICES.txt) for bundled components.
