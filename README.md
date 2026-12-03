@@ -3,8 +3,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/NerimoZ/sketio-viewer/releases/download/v0.1.3/Sketio-Viewer-Setup-0.1.3-x64.exe"><img src="docs/readme/download-installer.png" alt="Download the Sketio Viewer 0.1.3 installer for Windows x64" width="48%"></a>
-  <a href="https://github.com/NerimoZ/sketio-viewer/releases/download/v0.1.3/SketioViewer.exe"><img src="docs/readme/download-portable-v0.1.1.png" alt="Download the standalone Sketio Viewer 0.1.3 executable for Windows x64" width="48%"></a>
+  <a href="https://github.com/NerimoZ/sketio-viewer/releases/download/v0.1.4/Sketio-Viewer-Setup-0.1.4-x64.exe"><img src="docs/readme/download-installer.png" alt="Download the Sketio Viewer 0.1.4 installer for Windows x64" width="48%"></a>
+  <a href="https://github.com/NerimoZ/sketio-viewer/releases/download/v0.1.4/SketioViewer.exe"><img src="docs/readme/download-portable-v0.1.1.png" alt="Download the standalone Sketio Viewer 0.1.4 executable for Windows x64" width="48%"></a>
 </p>
 
 ![Time to visible TXT text in Sketio Viewer, Windows Notepad, and NeNe Nib.](docs/readme/startup-v0.1.1.png)

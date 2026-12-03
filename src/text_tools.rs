@@ -18,7 +18,7 @@ use windows_sys::Win32::{
 
 use crate::rich_edit::{CharRange, wide};
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Font {
     pub face: String,
     pub height: i32,

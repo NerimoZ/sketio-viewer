@@ -10,8 +10,8 @@ use windows_sys::Win32::{
     UI::{
         Controls::WM_MOUSELEAVE,
         Input::KeyboardAndMouse::{
-            SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_DOWN, VK_END, VK_ESCAPE,
-            VK_HOME, VK_RETURN, VK_UP,
+            GetFocus, IsWindowEnabled, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+            VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_RETURN, VK_UP,
         },
         WindowsAndMessaging::*,
     },
@@ -41,6 +41,7 @@ pub struct Item {
 
 struct Popup {
     owner: HWND,
+    previous_focus: HWND,
     items: Vec<Item>,
     dpi: i32,
     palette: Palette,
@@ -87,6 +88,7 @@ pub fn popup(owner: HWND, mut anchor: POINT, dpi: i32, palette: Palette, items: 
     let animations = animations_enabled();
     let mut data = Some(Box::new(RefCell::new(Popup {
         owner,
+        previous_focus: unsafe { GetFocus() },
         items,
         dpi,
         palette,
@@ -137,6 +139,23 @@ pub fn disable_shadow(window: HWND) {
             ptr::from_ref(&policy).cast(),
             mem::size_of_val(&policy) as u32,
         );
+    }
+}
+
+fn finish_popup(window: HWND, owner: HWND, previous_focus: HWND, command: Option<usize>) {
+    unsafe {
+        // A click outside the menu already chose a new target for keyboard input.
+        let restore = GetFocus() == window
+            && IsChild(owner, previous_focus) != 0
+            && IsWindowVisible(previous_focus) != 0
+            && IsWindowEnabled(previous_focus) != 0;
+        DestroyWindow(window);
+        if restore {
+            SetFocus(previous_focus);
+        }
+        if let Some(command) = command {
+            PostMessageW(owner, WM_COMMAND, command, 0);
+        }
     }
 }
 
@@ -291,15 +310,10 @@ unsafe extern "system" fn window_proc(
                         unsafe { SetTimer(window, FADE_TIMER, 15, None) };
                     }
                 } else {
-                    let action = data.command;
-                    let owner = data.owner;
+                    let (owner, previous_focus, action) =
+                        (data.owner, data.previous_focus, data.command);
                     drop(data);
-                    unsafe {
-                        DestroyWindow(window);
-                        if let Some(action) = action {
-                            PostMessageW(owner, WM_COMMAND, action, 0);
-                        }
-                    }
+                    finish_popup(window, owner, previous_focus, action);
                 }
                 return 0;
             }
@@ -360,15 +374,10 @@ unsafe extern "system" fn window_proc(
                 if let Some((started, beginning)) = data.closing {
                     let progress = (started.elapsed().as_secs_f32() / 0.075).min(1.0);
                     if progress >= 1.0 {
-                        let action = data.command;
-                        let owner = data.owner;
+                        let (owner, previous_focus, action) =
+                            (data.owner, data.previous_focus, data.command);
                         drop(data);
-                        unsafe {
-                            DestroyWindow(window);
-                            if let Some(action) = action {
-                                PostMessageW(owner, WM_COMMAND, action, 0);
-                            }
-                        }
+                        finish_popup(window, owner, previous_focus, action);
                         return 0;
                     }
                     data.alpha = (f32::from(beginning) * (1.0 - progress)) as u8;

@@ -85,7 +85,7 @@ fn render_html(document: ReadingHtml<'_>, theme: Theme, width_twips: i32) -> Ren
         list_prefix: None,
         quotes: 0,
         in_footnote: false,
-        in_table: false,
+        cell_width: None,
         pending_space: false,
         has_text: false,
         heading: None,
@@ -105,7 +105,13 @@ fn render_html(document: ReadingHtml<'_>, theme: Theme, width_twips: i32) -> Ren
 
     let mut tokens = Tokenizer::new(document.html.as_str()).flatten();
     while let Some(token) = tokens.next() {
-        if matches!(&token, Token::StartTag(tag) if tag.name.as_ref() == b"table") {
+        if let Token::StartTag(tag) = &token
+            && tag.name.as_ref() == b"table"
+        {
+            renderer.end_paragraph();
+            if let Some(id) = attribute(tag, b"id") {
+                renderer.anchor(id, renderer.position);
+            }
             renderer.table(read_table(&mut tokens));
         } else {
             renderer.token(token);
@@ -133,7 +139,7 @@ struct Renderer<'a> {
     list_prefix: Option<Option<u64>>,
     quotes: i32,
     in_footnote: bool,
-    in_table: bool,
+    cell_width: Option<i32>,
     pending_space: bool,
     has_text: bool,
     heading: Option<Heading>,
@@ -167,7 +173,23 @@ enum List {
 impl Renderer<'_> {
     fn token(&mut self, token: Token) {
         match token {
-            Token::StartTag(tag) => self.start(&tag),
+            Token::StartTag(tag) => {
+                let before = self.position;
+                self.start(&tag);
+                let position = if matches!(tag.name.as_ref(), b"br" | b"hr" | b"img") {
+                    before
+                } else {
+                    self.position
+                };
+                if let Some(id) = attribute(&tag, b"id") {
+                    self.anchor(id, position);
+                }
+                if tag.name.as_ref() == b"a"
+                    && let Some(name) = attribute(&tag, b"name")
+                {
+                    self.anchor(name, position);
+                }
+            }
             Token::EndTag(tag) => self.end(&tag.name),
             Token::String(text) => {
                 let text = String::from_utf8_lossy(&text.value);
@@ -200,7 +222,7 @@ impl Renderer<'_> {
 
     fn start(&mut self, tag: &StartTag<()>) {
         let name: &[u8] = &tag.name;
-        if self.in_table
+        if self.cell_width.is_some()
             && !matches!(
                 name,
                 b"a" | b"b"
@@ -216,6 +238,7 @@ impl Renderer<'_> {
                     | b"sub"
                     | b"mark"
                     | b"br"
+                    | b"img"
             )
         {
             self.pending_space = self.has_text;
@@ -226,10 +249,12 @@ impl Renderer<'_> {
             b"h1" | b"h2" | b"h3" | b"h4" | b"h5" | b"h6" => {
                 let level = name[1] - b'0';
                 self.begin_paragraph(Paragraph::Heading(level));
-                self.heading = Some(Heading {
-                    text: String::new(),
-                    position: self.position,
-                });
+                self.heading = attribute(tag, b"id")
+                    .is_none_or(str::is_empty)
+                    .then(|| Heading {
+                        text: String::new(),
+                        position: self.position,
+                    });
                 self.align(tag);
             }
             b"p" | b"summary" => {
@@ -272,13 +297,6 @@ impl Renderer<'_> {
             b"div" if attribute(tag, b"class") == Some("footnote-definition") => {
                 self.end_paragraph();
                 self.in_footnote = true;
-                if let Some(id) = attribute(tag, b"id") {
-                    self.occupied_ids.insert(id.into());
-                    self.anchors.push(Anchor {
-                        id: id.into(),
-                        position: self.position,
-                    });
-                }
             }
             b"div" | b"figure" | b"figcaption" | b"details" | b"dl" | b"dt" | b"dd" => {
                 self.end_paragraph();
@@ -329,7 +347,7 @@ impl Renderer<'_> {
             self.end_spans(index);
             return;
         }
-        if self.in_table {
+        if self.cell_width.is_some() {
             return;
         }
         match name {
@@ -414,6 +432,15 @@ impl Renderer<'_> {
         self.has_text = false;
         self.pending_space = false;
         self.list_prefix = None;
+    }
+
+    fn anchor(&mut self, id: &str, position: i32) {
+        if !id.is_empty() && self.occupied_ids.insert(id.into()) {
+            self.anchors.push(Anchor {
+                id: id.into(),
+                position,
+            });
+        }
     }
 
     fn finish_heading(&mut self) {
@@ -554,7 +581,9 @@ impl Renderer<'_> {
             .and_then(|width| width.parse::<i32>().ok())
             .filter(|width| *width > 0)
             .map_or(w as i64, i64::from);
-        let width = (width * 15).min(i64::from(self.width)).max(15);
+        let width = (width * 15)
+            .min(i64::from(self.cell_width.unwrap_or(self.width)))
+            .max(15);
         let height = ((width * i64::from(h)) / i64::from(w)).clamp(15, 31_680);
         let _ = writeln!(
             self.rtf,
@@ -581,11 +610,15 @@ impl Renderer<'_> {
         if columns == 0 {
             return;
         }
-        self.end_paragraph();
-        self.in_table = true;
         let pitch = self.width / columns as i32;
+        let native_cells = columns <= 63 && pitch >= 180;
+        self.cell_width = Some(if native_cells {
+            (pitch - 180).max(15)
+        } else {
+            self.width
+        });
         for row in rows {
-            if columns > 63 || pitch < 180 {
+            if !native_cells {
                 // Keep exceptionally wide tables readable when a control cannot fit native cells.
                 self.begin_paragraph(Paragraph::TableRow);
                 for (index, cell) in row.into_iter().enumerate() {
@@ -630,10 +663,13 @@ impl Renderer<'_> {
             self.rtf.push_str("\\row\n");
             self.position += 2; // RichEdit's row-end marker and paragraph break.
         }
-        self.in_table = false;
+        self.cell_width = None;
     }
 
     fn table_cell(&mut self, cell: Cell) {
+        for id in &cell.anchors {
+            self.anchor(id, self.position);
+        }
         self.has_text = false;
         self.pending_space = false;
         if cell.header {
@@ -651,6 +687,7 @@ impl Renderer<'_> {
 
 #[derive(Default)]
 struct Cell {
+    anchors: Vec<String>,
     header: bool,
     alignment: &'static str,
     tokens: Vec<Token>,
@@ -659,7 +696,17 @@ struct Cell {
 fn read_table(tokens: &mut impl Iterator<Item = Token>) -> Vec<Vec<Cell>> {
     let mut rows: Vec<Vec<Cell>> = Vec::new();
     let mut open_cell = false;
+    let mut anchors = Vec::new();
     for token in tokens {
+        if let Token::StartTag(tag) = &token
+            && matches!(
+                tag.name.as_ref(),
+                b"thead" | b"tbody" | b"tfoot" | b"tr" | b"th" | b"td"
+            )
+            && let Some(id) = attribute(tag, b"id")
+        {
+            anchors.push(id.to_owned());
+        }
         match &token {
             Token::EndTag(tag) if tag.name.as_ref() == b"table" => break,
             Token::StartTag(tag) if tag.name.as_ref() == b"tr" => {
@@ -672,6 +719,7 @@ fn read_table(tokens: &mut impl Iterator<Item = Token>) -> Vec<Vec<Cell>> {
                 }
                 if let Some(row) = rows.last_mut() {
                     row.push(Cell {
+                        anchors: std::mem::take(&mut anchors),
                         header: tag.name.as_ref() == b"th",
                         alignment: match attribute(tag, b"align").or_else(|| {
                             let (name, value) = attribute(tag, b"style")?.split_once(':')?;

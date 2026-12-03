@@ -1,10 +1,13 @@
 use std::{mem, ptr};
 
 use windows_sys::Win32::{
-    Foundation::{GlobalFree, HGLOBAL, HWND, RECT},
+    Foundation::{
+        ERROR_CANCELLED, ERROR_PRINT_CANCELLED, GetLastError, GlobalFree, HGLOBAL, HWND, RECT,
+        SetLastError,
+    },
     Graphics::Gdi::{
         DeleteDC, GetDeviceCaps, HDC, HORZRES, LOGPIXELSX, LOGPIXELSY, PHYSICALHEIGHT,
-        PHYSICALOFFSETX, PHYSICALOFFSETY, PHYSICALWIDTH, VERTRES,
+        PHYSICALOFFSETX, PHYSICALOFFSETY, PHYSICALWIDTH, SP_USERABORT, VERTRES,
     },
     Storage::Xps::{AbortDoc, DOCINFOW, EndDoc, EndPage, StartDocW, StartPage},
     UI::{
@@ -167,6 +170,14 @@ fn dialog_error(label: &str) -> Result<(), String> {
     }
 }
 
+fn print_start_failure(job: i32, error: u32) -> Result<(), String> {
+    if job == SP_USERABORT || matches!(error, ERROR_CANCELLED | ERROR_PRINT_CANCELLED) {
+        Ok(())
+    } else {
+        Err("The printer could not start the print job.".into())
+    }
+}
+
 fn paginated_print(
     reader: HWND,
     dc: HDC,
@@ -206,8 +217,10 @@ fn paginated_print(
                     lpszDocName: title.as_ptr(),
                     ..unsafe { mem::zeroed() }
                 };
-                if unsafe { StartDocW(dc, &info) } <= 0 {
-                    return Err("The printer could not start the print job.".into());
+                unsafe { SetLastError(0) };
+                let job = unsafe { StartDocW(dc, &info) };
+                if job <= 0 {
+                    return print_start_failure(job, unsafe { GetLastError() });
                 }
                 started = true;
             }
@@ -245,4 +258,20 @@ fn paginated_print(
         }
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancelled_output_is_quiet_but_printer_failure_is_reported() {
+        assert!(print_start_failure(-1, ERROR_CANCELLED).is_ok());
+        assert!(print_start_failure(-1, ERROR_PRINT_CANCELLED).is_ok());
+        assert!(print_start_failure(SP_USERABORT, 0).is_ok());
+        assert!(print_start_failure(-1, 0).is_err());
+        assert!(
+            print_start_failure(-1, windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED).is_err()
+        );
+    }
 }

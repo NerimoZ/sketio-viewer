@@ -13,8 +13,9 @@ use windows_sys::Win32::{
     UI::{
         Controls::{NMHDR, ShowScrollBar},
         WindowsAndMessaging::{
-            ES_AUTOVSCROLL, ES_MULTILINE, ES_NOHIDESEL, ES_READONLY, IsWindowVisible, SB_HORZ,
-            SendMessageW, WM_LBUTTONUP, WM_SETREDRAW, WM_SETTEXT, WM_USER,
+            ES_AUTOVSCROLL, ES_MULTILINE, ES_NOHIDESEL, ES_READONLY, GWL_STYLE, GetWindowLongW,
+            IsWindowVisible, SB_HORZ, SendMessageW, WM_LBUTTONUP, WM_SETREDRAW, WM_SETTEXT,
+            WM_USER,
         },
     },
 };
@@ -25,10 +26,8 @@ pub const STYLE: u32 = (ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY | ES_NOHIDES
 
 // RichEdit messages and structures follow the packing and definitions in the Windows SDK's Richedit.h.
 const EM_EXGETSEL: u32 = WM_USER + 52;
-const EM_EXLINEFROMCHAR: u32 = WM_USER + 54;
 const EM_GETTEXTRANGE: u32 = WM_USER + 75;
 const EM_SETTARGETDEVICE: u32 = WM_USER + 72;
-const EM_LINEINDEX: u32 = 0x00bb;
 const ENM_SELCHANGE: LPARAM = 0x0008_0000;
 const EN_SELCHANGE: u32 = 0x0702;
 const EM_EXSETSEL: u32 = WM_USER + 55;
@@ -89,8 +88,19 @@ struct CharFormat {
     face: [u16; 32],
 }
 
+pub fn has_history(control: HWND) -> bool {
+    unsafe {
+        SendMessageW(control, 0x00c6, 0, 0) != 0 // EM_CANUNDO
+            || SendMessageW(control, WM_USER + 85, 0, 0) != 0 // EM_CANREDO
+    }
+}
+
 pub fn read_only(control: HWND, locked: bool) {
     unsafe { SendMessageW(control, 0x00cf, usize::from(locked), 0) }; // EM_SETREADONLY
+}
+
+pub fn is_read_only(control: HWND) -> bool {
+    unsafe { GetWindowLongW(control, GWL_STYLE) & ES_READONLY != 0 }
 }
 
 pub fn set_palette(control: HWND, palette: Palette) {
@@ -111,13 +121,22 @@ pub fn new_text(control: HWND, source: &str, palette: Palette) {
         );
     }
     // Large files avoid both a whole UTF-16 buffer here and RichEdit's WM_SETTEXT copy.
-    let streamed = source.len() >= STREAM_TEXT_THRESHOLD
+    let editable = !is_read_only(control);
+    let streamed = (source.len() >= STREAM_TEXT_THRESHOLD
+        || (editable && source.contains('\u{2029}')))
         && (stream_plain_rtf(control, source, palette)
             || (!source.starts_with('\u{feff}')
+                && !crate::editor_text::needs_encoding(source)
                 && stream_in(control, source, SF_TEXT_UTF8).is_ok()));
     if !streamed {
         let source = crate::file_edit::normalized(source);
-        unsafe { SendMessageW(control, WM_SETTEXT, 0, wide(&*source).as_ptr() as LPARAM) };
+        let mut units = wide(&*source);
+        if editable {
+            for unit in &mut units {
+                *unit = crate::editor_text::plain_fallback(*unit);
+            }
+        }
+        unsafe { SendMessageW(control, WM_SETTEXT, 0, units.as_ptr() as LPARAM) };
     }
     unsafe {
         SendMessageW(control, 0x00cd, 0, 0); // EM_EMPTYUNDOBUFFER
@@ -157,7 +176,16 @@ pub fn search_units(control: HWND) -> Vec<u16> {
     // Preserve native character offsets across table delimiters and embedded objects.
     const GT_RAWTEXT: u32 = 4;
     let mut text = get_text_units(control, GT_RAWTEXT);
-    normalize_search_units(&mut text);
+    if is_read_only(control) {
+        normalize_search_units(&mut text);
+    } else {
+        crate::editor_text::decode(&mut text);
+        for unit in &mut text {
+            if *unit == 13 {
+                *unit = 10;
+            }
+        }
+    }
     text
 }
 
@@ -182,7 +210,11 @@ fn normalize_search_units(text: &mut [u16]) {
 }
 
 fn get_text(control: HWND, flags: u32) -> String {
-    String::from_utf16_lossy(&get_text_units(control, flags)).replace('\r', "\n")
+    let mut text = get_text_units(control, flags);
+    if !is_read_only(control) {
+        crate::editor_text::decode(&mut text);
+    }
+    String::from_utf16_lossy(&text).replace('\r', "\n")
 }
 
 fn get_text_units(control: HWND, flags: u32) -> Vec<u16> {
@@ -194,7 +226,12 @@ fn get_text_units(control: HWND, flags: u32) -> Vec<u16> {
         default_char: usize,
         used_default_char: usize,
     }
-    let length = text_length(control);
+    let length = if flags & 2 != 0 {
+        let selected = selection(control);
+        (selected.end - selected.start).max(0) as usize
+    } else {
+        text_length(control)
+    };
     let mut text = vec![0u16; length + 1];
     let request = GetText {
         bytes: (text.len() * size_of::<u16>()) as u32,
@@ -341,52 +378,136 @@ fn format(control: HWND, style: Style, palette: Palette, scope: WPARAM) {
 }
 
 pub fn replace(control: HWND, range: CharRange, text: &[u16]) {
+    if let Err(message) = try_replace(control, range, text) {
+        crate::alert(control, message);
+    }
+}
+
+fn try_replace(control: HWND, range: CharRange, text: &[u16]) -> Result<(), &'static str> {
+    let previous = selection(control);
     select(control, range, false);
-    unsafe {
-        SendMessageW(control, 0x00c2, 1, text.as_ptr() as LPARAM);
-    } // EM_REPLACESEL
+    let range = selection(control); // Resolve -1 and clamp to the current document.
+    let selected = range.end.saturating_sub(range.start) as usize;
+    let unchanged = text_length(control).saturating_sub(selected);
+    let mut inserted = text.strip_suffix(&[0]).unwrap_or(text).len();
+    inserted -= text.windows(2).filter(|pair| *pair == [13, 10]).count();
+    let expected = unchanged.saturating_add(inserted);
+    let limit = unsafe { SendMessageW(control, 0x00d5, 0, 0) } as usize; // EM_GETLIMITTEXT
+    if expected > limit {
+        select(control, previous, false);
+        return Err("The replacement exceeds the document size limit.");
+    }
+    if text.contains(&0x2029) {
+        let rtf = live_rtf::selection_rtf(text);
+        if stream_in(control, &rtf, SF_RTF | SFF_SELECTION).is_ok()
+            && text_length(control) == expected
+        {
+            return Ok(());
+        }
+        // A failed import may have replaced only part of the selection. The text
+        // on either side is untouched, so replace precisely what it left behind.
+        let current_end = range.start + text_length(control).saturating_sub(unchanged) as i32;
+        select(
+            control,
+            CharRange {
+                start: range.start,
+                end: current_end,
+            },
+            false,
+        );
+        let fallback: Vec<_> = text
+            .iter()
+            .copied()
+            .map(crate::editor_text::plain_fallback)
+            .collect();
+        unsafe { SendMessageW(control, 0x00c2, 1, fallback.as_ptr() as LPARAM) };
+    } else {
+        let text = crate::editor_text::encode_units(text);
+        unsafe { SendMessageW(control, 0x00c2, 1, text.as_ptr() as LPARAM) };
+    }
+    (text_length(control) == expected)
+        .then_some(())
+        .ok_or("Windows could not complete the text replacement.")
 }
 
 pub fn plain_paste(control: HWND) {
-    unsafe { SendMessageW(control, WM_USER + 64, 13, 0) }; // EM_PASTESPECIAL, CF_UNICODETEXT
+    if let Some(text) = crate::text_clipboard::read(control)
+        && !text.is_empty()
+    {
+        replace(control, selection(control), &wide(text));
+    }
 }
 
-pub fn format_without_undo(control: HWND, apply: impl FnOnce()) {
+/// Let RichEdit provide its usual rich clipboard formats for ordinary selections.
+/// Escaped text must leave the app as valid, original Unicode.
+pub fn copy_special_text(control: HWND, cut: bool) -> bool {
+    if is_read_only(control) {
+        return false;
+    }
+    let mut units = get_text_units(control, 2); // GT_SELECTION
+    let has_control_break = units.iter().any(|u| matches!(u, 11 | 12));
+    if !crate::editor_text::decode(&mut units) && !has_control_break {
+        return false;
+    }
+    let text = String::from_utf16_lossy(&units).replace('\r', "\r\n");
+    if crate::text_clipboard::write(control, &text.encode_utf16().collect::<Vec<_>>()) && cut {
+        replace(control, selection(control), &[0]);
+    }
+    true
+}
+
+type Interface = *mut *const usize;
+
+struct TomInterface(Interface);
+
+impl Drop for TomInterface {
+    fn drop(&mut self) {
+        unsafe {
+            let release: unsafe extern "system" fn(Interface) -> u32 =
+                mem::transmute(*(*self.0).add(2));
+            release(self.0);
+        }
+    }
+}
+
+fn text_document(control: HWND) -> Option<TomInterface> {
     // ITextDocument comes from RichEdit's IRichEditOle via QueryInterface.
-    type Interface = *mut *const usize;
-    type Release = unsafe extern "system" fn(Interface) -> u32;
     type Query = unsafe extern "system" fn(Interface, *const GUID, *mut Interface) -> i32;
-    type Undo = unsafe extern "system" fn(Interface, i32, *mut i32) -> i32;
-    type Freeze = unsafe extern "system" fn(Interface, *mut i32) -> i32;
     const TEXT_DOCUMENT: GUID = GUID::from_u128(0x8cc497c0_a1df_11ce_8098_00aa0047be5d);
-    const TOM_SUSPEND: i32 = -9999995;
-    const TOM_RESUME: i32 = -9999994;
     let mut ole: Interface = ptr::null_mut();
     unsafe {
         SendMessageW(control, WM_USER + 60, 0, ptr::from_mut(&mut ole) as LPARAM);
         if ole.is_null() {
-            return;
+            return None;
         }
+        let ole = TomInterface(ole);
         let mut document: Interface = ptr::null_mut();
-        let query: Query = mem::transmute(**ole);
-        let result = query(ole, &TEXT_DOCUMENT, &mut document);
-        let release: Release = mem::transmute(*(*ole).add(2));
-        release(ole);
-        if result >= 0 && !document.is_null() {
-            let undo: Undo = mem::transmute(*(*document).add(22));
-            if undo(document, TOM_SUSPEND, ptr::null_mut()) >= 0 {
-                let freeze: Freeze = mem::transmute(*(*document).add(18));
-                let unfreeze: Freeze = mem::transmute(*(*document).add(19));
-                let mut count = 0;
-                let frozen = freeze(document, &mut count) >= 0;
-                apply();
-                if frozen {
-                    unfreeze(document, &mut count);
-                }
-                undo(document, TOM_RESUME, ptr::null_mut());
+        let query: Query = mem::transmute(**ole.0);
+        let result = query(ole.0, &TEXT_DOCUMENT, &mut document);
+        (result >= 0 && !document.is_null()).then(|| TomInterface(document))
+    }
+}
+
+pub fn format_without_undo(control: HWND, apply: impl FnOnce()) {
+    type Undo = unsafe extern "system" fn(Interface, i32, *mut i32) -> i32;
+    type Freeze = unsafe extern "system" fn(Interface, *mut i32) -> i32;
+    const TOM_SUSPEND: i32 = -9999995;
+    const TOM_RESUME: i32 = -9999994;
+    let Some(document) = text_document(control) else {
+        return;
+    };
+    unsafe {
+        let undo: Undo = mem::transmute(*(*document.0).add(22));
+        if undo(document.0, TOM_SUSPEND, ptr::null_mut()) >= 0 {
+            let freeze: Freeze = mem::transmute(*(*document.0).add(18));
+            let unfreeze: Freeze = mem::transmute(*(*document.0).add(19));
+            let mut count = 0;
+            let frozen = freeze(document.0, &mut count) >= 0;
+            apply();
+            if frozen {
+                unfreeze(document.0, &mut count);
             }
-            let release: Release = mem::transmute(*(*document).add(2));
-            release(document);
+            undo(document.0, TOM_RESUME, ptr::null_mut());
         }
     }
 }
@@ -438,13 +559,54 @@ impl Default for Cursor {
 
 pub fn cursor(control: HWND, selection: CharRange) -> Cursor {
     let caret = selection.end.max(0);
-    let line =
-        unsafe { SendMessageW(control, EM_EXLINEFROMCHAR, 0, caret as LPARAM) as i32 }.max(0);
-    let start = unsafe { SendMessageW(control, EM_LINEINDEX, line as WPARAM, 0) as i32 }.max(0);
+    let (line, start) = paragraph_at(control, caret).unwrap_or_else(|| {
+        let mut line = 1;
+        let mut start = 0;
+        for (index, unit) in search_units(control)
+            .into_iter()
+            .take(caret as usize)
+            .enumerate()
+        {
+            if unit == u16::from(b'\n') {
+                line += 1;
+                start = index as i32 + 1;
+            }
+        }
+        (line, start)
+    });
     Cursor {
-        line: line + 1,
+        line,
         column: unicode_count(control, CharRange { start, end: caret }) + 1,
         selected: unicode_count(control, selection),
+    }
+}
+
+fn paragraph_at(control: HWND, caret: i32) -> Option<(i32, i32)> {
+    // The TOM paragraph index ignores display wrapping. Use a detached range
+    // so measuring the position never changes the user's selection or scroll.
+    const TOM_PARAGRAPH: i32 = 4;
+    type Range = unsafe extern "system" fn(Interface, i32, i32, *mut Interface) -> i32;
+    type GetIndex = unsafe extern "system" fn(Interface, i32, *mut i32) -> i32;
+    type StartOf = unsafe extern "system" fn(Interface, i32, i32, *mut i32) -> i32;
+    let document = text_document(control)?;
+    unsafe {
+        let make_range: Range = mem::transmute(*(*document.0).add(24));
+        let mut range = ptr::null_mut();
+        if make_range(document.0, caret, caret, &mut range) < 0 || range.is_null() {
+            return None;
+        }
+        let range = TomInterface(range);
+        let get_index: GetIndex = mem::transmute(*(*range.0).add(26));
+        let start_of: StartOf = mem::transmute(*(*range.0).add(33));
+        let mut line = 0;
+        let mut delta = 0;
+        if get_index(range.0, TOM_PARAGRAPH, &mut line) < 0
+            || line < 1
+            || start_of(range.0, TOM_PARAGRAPH, 0, &mut delta) < 0
+        {
+            return None;
+        }
+        Some((line, caret + delta))
     }
 }
 
@@ -606,7 +768,16 @@ pub fn show(
         SendMessageW(control, WM_SETTEXT, 0, wide("").as_ptr() as LPARAM);
         SendMessageW(control, EM_SETBKGNDCOLOR, 0, background as LPARAM);
     }
-    if let Err(error) = stream_in(control, rtf, SF_RTF) {
+    // RichEdit silently drops inline pictures when it imports into a read-only control.
+    let locked = is_read_only(control);
+    if locked {
+        read_only(control, false);
+    }
+    let result = stream_in(control, rtf, SF_RTF);
+    if locked {
+        read_only(control, true);
+    }
+    if let Err(error) = result {
         resume_drawing();
         return Err(error);
     }
@@ -667,13 +838,15 @@ fn stream_in(control: HWND, source: &str, flags: WPARAM) -> std::io::Result<()> 
 
 fn stream_plain_rtf(control: HWND, source: &str, palette: Palette) -> bool {
     // Use the native text importer for unusual control characters.
-    if source
-        .bytes()
-        .any(|byte| matches!(byte, 0..=8 | 11..=12 | 14..=31 | 127))
+    let editable = !is_read_only(control);
+    if !editable
+        && source
+            .bytes()
+            .any(|byte| matches!(byte, 0..=8 | 11..=12 | 14..=31 | 127))
     {
         return false;
     }
-    let mut rtf = live_rtf::PlainText::new(source, palette);
+    let mut rtf = live_rtf::PlainText::new(source, palette, editable);
     stream_from(control, SF_RTF, &mut |buffer| rtf.read(buffer)).is_ok() && rtf.finished()
 }
 
@@ -766,6 +939,48 @@ mod tests {
     }
 
     #[test]
+    fn unicode_line_separators_keep_distinct_source_values_and_visible_line_breaks() {
+        let _ui = native_ui();
+        let control = unsafe {
+            CreateWindowExW(
+                0,
+                wide(CLASS).as_ptr(),
+                ptr::null(),
+                WS_POPUP | STYLE,
+                0,
+                0,
+                480,
+                320,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null(),
+            )
+        };
+        assert!(!control.is_null());
+        read_only(control, false);
+        let sample = "A\u{2028}B\u{2029}C\u{b}D\u{c}E\n";
+        new_text(control, sample, Palette::new(false));
+        assert_eq!(
+            source(control),
+            sample,
+            "raw {:?}",
+            get_text_units(control, 4)
+        );
+        let rows: Vec<_> = (0..5)
+            .map(|i| char_position(control, i * 2).unwrap().y)
+            .collect();
+        assert!(rows.windows(2).all(|pair| pair[0] < pair[1]), "{rows:?}");
+        let selection = CharRange { start: 2, end: 3 };
+        select(control, selection, false);
+        unsafe { SendMessageW(control, WM_USER + 53, 0, text_length(control) as LPARAM) };
+        assert!(try_replace(control, selection, &wide("oversized\u{2029}paste")).is_err());
+        assert_eq!(source(control), sample);
+        assert!(super::selection(control) == selection);
+        unsafe { DestroyWindow(control) };
+    }
+
+    #[test]
     fn large_plain_text_stream_preserves_unicode_line_breaks_and_undo() {
         let _ui = native_ui();
         let control = unsafe {
@@ -786,7 +1001,7 @@ mod tests {
         };
         assert!(!control.is_null());
         let original = format!(
-            "{}{}",
+            "{}{}\u{2028}\u{10000}\u{2029}\u{fffc}\u{fff9}\u{fffd}\u{fdef}\u{7}\u{b}\u{c}",
             "a".repeat(4095),
             "🦀Привет\r\n世界\rX\r\r\n{\\rtf1}\tY\n".repeat(8500)
         );
@@ -831,6 +1046,40 @@ mod tests {
 
     fn rich_edit_test_undo(control: HWND) -> isize {
         unsafe { SendMessageW(control, 0x00c7, 0, 0) } // EM_UNDO
+    }
+
+    #[test]
+    fn cursor_counts_logical_paragraphs_and_unicode_through_soft_wraps() {
+        let _ui = native_ui();
+        let control = unsafe {
+            CreateWindowExW(
+                0,
+                wide(CLASS).as_ptr(),
+                ptr::null(),
+                WS_POPUP | STYLE,
+                0,
+                0,
+                130,
+                300,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null(),
+            )
+        };
+        assert!(!control.is_null());
+        let first = "word ".repeat(100);
+        new_text(control, &format!("{first}\r\n🦀Z\r\n"), Palette::new(false));
+        let second = first.len() as i32 + 1;
+        assert!(unsafe { SendMessageW(control, 0x00ba, 0, 0) } > 3); // wrapped display rows
+        let measure = |start, end| {
+            let current = cursor(control, CharRange { start, end });
+            (current.line, current.column, current.selected)
+        };
+        assert_eq!(measure(second, second), (2, 1, 0));
+        assert_eq!(measure(second, second + 2), (2, 2, 1));
+        assert_eq!(measure(second + 4, second + 4), (3, 1, 0));
+        unsafe { DestroyWindow(control) };
     }
 
     #[test]
@@ -930,6 +1179,69 @@ mod tests {
         assert!(jump.x > right.x + 100);
         assert!(jump.y < right.y);
         assert!(char_position(control, next.position).unwrap().y > right.y);
+        unsafe { DestroyWindow(control) };
+    }
+
+    #[test]
+    fn reading_images_and_explicit_anchors_preserve_native_character_positions() {
+        use crate::{
+            document::Document,
+            rtf::{self, Theme},
+        };
+
+        let _ui = native_ui();
+        let control = unsafe {
+            CreateWindowExW(
+                0,
+                wide(CLASS).as_ptr(),
+                ptr::null(),
+                WS_POPUP | STYLE,
+                0,
+                0,
+                450,
+                480,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null(),
+            )
+        };
+        assert!(!control.is_null());
+        let md = concat!(
+            "<a id=\"top\" name=\"legacy\"></a>\n\n",
+            "A![photo](docs/readme/features.png)B\n\n",
+            "| Photo | Link |\n|---|---|\n",
+            "| ![photo](docs/readme/features.png) | [Go](#section) |\n",
+            "| ![Fallback](missing-pic.png) | 🦀 |\n\n",
+            "<h2 id=\"section\">Section</h2>\n",
+        );
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("image-test.md");
+        let doc = Document::from_source(md.into(), Some(path));
+        let view = rtf::render(&doc, md, Theme::Light, 5400);
+        show(control, &view.rtf, Palette::new(false).paper, []).unwrap();
+        let raw = get_text_units(control, 4);
+        assert_eq!(raw.iter().filter(|&&c| c == 0xfffc).count(), 2);
+        assert!(String::from_utf16_lossy(&raw).contains("Fallback"));
+        let link = &view.links[0];
+        assert_eq!(
+            String::from_utf16_lossy(&raw[link.start as usize..link.end as usize]),
+            "Go"
+        );
+        for id in ["top", "legacy", "section"] {
+            let anchor = view.anchors.iter().find(|anchor| anchor.id == id).unwrap();
+            if id == "section" {
+                assert!(
+                    String::from_utf16_lossy(&raw[anchor.position as usize..])
+                        .starts_with("Section")
+                );
+            } else {
+                assert_eq!(anchor.position, 0);
+            }
+        }
+        assert_ne!(
+            unsafe { GetWindowLongW(control, GWL_STYLE) } & ES_READONLY,
+            0
+        );
         unsafe { DestroyWindow(control) };
     }
 

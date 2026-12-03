@@ -13,10 +13,11 @@ pub struct PlainText<'a> {
     output: String,
     consumed: usize,
     closed: bool,
+    editable: bool,
 }
 
 impl<'a> PlainText<'a> {
-    pub fn new(source: &'a str, palette: Palette) -> Self {
+    pub fn new(source: &'a str, palette: Palette, editable: bool) -> Self {
         let output = text_tools::with_font(|font| {
             let mut rtf = String::with_capacity(CHUNK_BYTES + 16);
             header(&mut rtf, font, palette);
@@ -28,6 +29,7 @@ impl<'a> PlainText<'a> {
             output,
             consumed: 0,
             closed: false,
+            editable,
         }
     }
 
@@ -74,7 +76,14 @@ impl<'a> PlainText<'a> {
                 '\n' => self.output.push_str("\\par\n"),
                 character => {
                     for &unit in character.encode_utf16(&mut [0; 2]).iter() {
-                        write_unit(&mut self.output, unit);
+                        write_unit(
+                            &mut self.output,
+                            if self.editable {
+                                crate::editor_text::encode(unit)
+                            } else {
+                                unit
+                            },
+                        );
                     }
                 }
             }
@@ -92,6 +101,27 @@ pub struct Paragraph {
     pub height: i32,
     pub padding: i32,
     pub collapsed: bool,
+}
+
+/// RichEdit interprets a literal LF as an ordinary paragraph break in
+/// EM_REPLACESEL. A selection RTF stream can store the distinct UTF-16 unit.
+pub fn selection_rtf(units: &[u16]) -> String {
+    let mut rtf = String::from(r"{\rtf1\ansi\uc1{\fonttbl{\f2\fnil\cpg65001 Segoe UI;}}");
+    let mut units = units.iter().copied().peekable();
+    while let Some(unit) = units.next() {
+        match unit {
+            0 => break,
+            13 | 10 => {
+                if unit == 13 && units.peek() == Some(&10) {
+                    units.next();
+                }
+                rtf.push_str(r"\par ");
+            }
+            other => write_unit(&mut rtf, crate::editor_text::encode(other)),
+        }
+    }
+    rtf.push('}');
+    rtf
 }
 
 pub enum ImportTarget {
@@ -158,7 +188,7 @@ pub fn render(
 fn header(output: &mut String, font: &Font, palette: Palette) {
     output.push_str(r"{\rtf1\ansi\ansicpg1252\deff0\uc1{\fonttbl{\f0\fnil ");
     write_text(output, font.face.encode_utf16());
-    output.push_str(r";}{\f1\fmodern Consolas;}}{\colortbl;");
+    output.push_str(r";}{\f1\fmodern Consolas;}{\f2\fnil\cpg65001 Segoe UI;}}{\colortbl;");
     for color in [palette.ink, palette.accent] {
         let _ = write!(
             output,
@@ -213,13 +243,16 @@ fn write_style(output: &mut String, style: Style, base: Option<Style>) {
 
 fn write_text(output: &mut String, units: impl Iterator<Item = u16>) {
     for unit in units {
-        write_unit(output, unit);
+        write_unit(output, crate::editor_text::encode(unit));
     }
 }
 
 fn write_unit(output: &mut String, unit: u16) {
     match unit {
         9 => output.push_str(r"\tab "),
+        // The ANSI font importer turns a literal LF back into a native CR.
+        // The UTF-8 font entry keeps it distinct. Scope it to the break alone.
+        10 => output.push_str(r"{\f2\u10?}"),
         32..=126 => {
             let ch = char::from(unit as u8);
             if matches!(ch, '\\' | '{' | '}') {

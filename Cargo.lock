@@ -330,8 +330,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0fda2ff0d084019ba4d7c6f371c95d8fd75ce3524c3cb8fb653a3023f6323e64"
 
 [[package]]
+name = "similar"
+version = "3.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d2f8bec09ae8fae0f4f265a4559a9334be3929d8504e9b536df0a41302bd1733"
+
+[[package]]
 name = "sketio-viewer"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "embed-resource",
  "html5gum",
@@ -340,6 +346,7 @@ dependencies = [
  "rfd",
  "serde",
  "serde_json",
+ "similar",
  "windows-sys 0.59.0",
 ]
 

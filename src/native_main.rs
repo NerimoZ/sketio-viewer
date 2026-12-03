@@ -2,6 +2,7 @@
 
 mod chrome;
 mod document;
+mod editor_text;
 mod file_edit;
 mod find_text;
 mod floating;
@@ -12,6 +13,7 @@ mod printing;
 mod rich_edit;
 mod rtf;
 mod session;
+mod text_clipboard;
 mod text_tools;
 
 use std::{
@@ -56,9 +58,9 @@ use windows_sys::Win32::{
         },
         Input::KeyboardAndMouse::{
             GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT,
-            TrackMouseEvent, VK_ADD, VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE, VK_F3, VK_F5, VK_HOME,
-            VK_INSERT, VK_LEFT, VK_MENU, VK_NEXT, VK_OEM_MINUS, VK_OEM_PLUS, VK_PRIOR, VK_RETURN,
-            VK_SHIFT, VK_SUBTRACT, VK_TAB, VK_UP,
+            TrackMouseEvent, VK_ADD, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F3,
+            VK_F5, VK_HOME, VK_INSERT, VK_LEFT, VK_MENU, VK_NEXT, VK_OEM_MINUS, VK_OEM_PLUS,
+            VK_PRIOR, VK_RETURN, VK_SHIFT, VK_SUBTRACT, VK_TAB, VK_UP,
         },
         Shell::{
             DefSubclassProc, DragAcceptFiles, DragFinish, DragQueryFileW, HDROP,
@@ -171,13 +173,7 @@ impl Controls {
             "",
             WS_TABSTOP | WS_CLIPSIBLINGS | ES_AUTOHSCROLL as u32,
         )?;
-        let document = child(
-            window,
-            READER,
-            rich_edit::CLASS,
-            "",
-            rich_edit::STYLE | WS_VISIBLE | WS_VSCROLL | WS_TABSTOP | WS_CLIPSIBLINGS,
-        )?;
+        let document = Self::reader(window)?;
         Ok(Self {
             document,
             query,
@@ -185,9 +181,43 @@ impl Controls {
             search,
         })
     }
+
+    fn reader(window: HWND) -> io::Result<HWND> {
+        child(
+            window,
+            READER,
+            rich_edit::CLASS,
+            "",
+            rich_edit::STYLE | WS_VISIBLE | WS_VSCROLL | WS_TABSTOP | WS_CLIPSIBLINGS,
+        )
+    }
+}
+
+// RichEdit owns the undo and redo stacks. Keep the actual child window while
+// its tab is inactive or showing a reading view. Untouched tabs need no window.
+struct ParkedEditor {
+    window: ChildWindow,
+    appearance: EditorAppearance,
+}
+
+struct ChildWindow(HWND);
+
+impl Drop for ChildWindow {
+    fn drop(&mut self) {
+        unsafe { DestroyWindow(self.0) };
+    }
+}
+
+#[derive(PartialEq)]
+struct EditorAppearance {
+    font: text_tools::Font,
+    theme: Theme,
+    // Live Markdown has additional paragraph geometry painted by the viewer.
+    markdown_layout: Option<(i32, bool, i32, u32)>,
 }
 
 struct Tab {
+    session_id: String,
     width: i32,
     document: Rc<Document>,
     position: POINT,
@@ -196,11 +226,13 @@ struct Tab {
     deferred: bool,
     caret: CharRange,
     reading: bool,
+    editor: Option<ParkedEditor>,
 }
 
 impl Tab {
     fn new(document: Rc<Document>) -> Self {
         Self {
+            session_id: session::new_tab_id(),
             width: tab_width(&document.title),
             document,
             position: POINT { x: 0, y: 0 },
@@ -209,6 +241,7 @@ impl Tab {
             deferred: false,
             caret: CharRange::default(),
             reading: false,
+            editor: None,
         }
     }
     fn restore(path: PathBuf) -> Result<Self, String> {
@@ -265,6 +298,7 @@ struct App {
     theme: Theme,
     paper_brush: HBRUSH,
     settings: Option<PathBuf>,
+    session_base: Option<session::Workspace>,
     trail: Vec<PathBuf>,
     width_twips: i32,
     dpi: i32,
@@ -345,6 +379,7 @@ fn run() -> io::Result<()> {
         active,
         zoom,
         error: startup_error,
+        session_base,
     } = startup_tabs(settings.as_deref(), separate_window);
     let document = Rc::clone(&tabs[active].document);
     let position = tabs[active].position;
@@ -438,6 +473,7 @@ fn run() -> io::Result<()> {
         rendered: None,
         theme,
         settings,
+        session_base,
         trail: Vec::new(),
         paper_brush: ptr::null_mut(),
         width_twips: 0,
@@ -517,7 +553,7 @@ fn run() -> io::Result<()> {
     }
     // Let the editor paint before writing the initial session to disk.
     if !separate_window && unsafe { SetTimer(window, STARTUP_SESSION_TIMER, 10, None) } == 0 {
-        app.borrow().save_session();
+        app.borrow_mut().save_session();
     }
     if let Some(error) = startup_error {
         alert(window, &error);
@@ -679,7 +715,7 @@ fn scale_position(value: i32, from: i32, to: i32) -> i32 {
 }
 
 impl App {
-    fn save_session(&self) {
+    fn save_session(&mut self) {
         if self.separate_window {
             return;
         }
@@ -695,6 +731,7 @@ impl App {
                     tab.position
                 };
                 session::Tab::new(
+                    &tab.session_id,
                     tab.document.path.as_deref(),
                     [position.x, position.y],
                     tab.document.untitled,
@@ -706,7 +743,7 @@ impl App {
             active: self.active_tab,
             zoom: self.requested_zoom(),
         };
-        let _ = session::save(self.settings.as_deref(), &workspace);
+        let _ = session::save(self.settings.as_deref(), &mut self.session_base, workspace);
     }
 
     fn chrome(&self) -> Chrome {
@@ -797,7 +834,63 @@ impl App {
         }
     }
 
-    fn remember_tab(&mut self) {
+    fn editor_appearance(&self) -> EditorAppearance {
+        EditorAppearance {
+            font: text_tools::with_font(Clone::clone),
+            theme: self.theme,
+            markdown_layout: self.live_enabled().then(|| {
+                (
+                    self.document_width_twips(),
+                    self.word_wrap,
+                    self.dpi,
+                    self.zoom,
+                )
+            }),
+        }
+    }
+
+    fn park_editor(&mut self) -> io::Result<()> {
+        let current = self.controls.document;
+        if !self.editable() || !rich_edit::has_history(current) {
+            return Ok(());
+        }
+        let next = Controls::reader(self.window)?;
+        let state = unsafe { GetWindowLongPtrW(self.window, GWLP_USERDATA) } as usize;
+        if unsafe { SetWindowSubclass(next, Some(editor_proc), 1, state) } == 0 {
+            let error = io::Error::last_os_error();
+            unsafe { DestroyWindow(next) };
+            return Err(error);
+        }
+        unsafe { SetWindowLongPtrW(current, GWLP_ID, 0) };
+        visible(current, false);
+        self.tabs[self.active_tab].editor = Some(ParkedEditor {
+            window: ChildWindow(current),
+            appearance: self.editor_appearance(),
+        });
+        self.controls.document = next;
+        rich_edit::set_wrap(next, self.word_wrap);
+        self.resize();
+        Ok(())
+    }
+
+    fn resume_editor(&mut self) -> Option<EditorAppearance> {
+        if !self.wants_editor() {
+            return None;
+        }
+        let mut parked = self.tabs[self.active_tab].editor.take()?;
+        // Swap ownership before dropping the temporary viewer: only the visible
+        // editor may have the READER command ID and receive input notifications.
+        mem::swap(&mut self.controls.document, &mut parked.window.0);
+        drop(parked.window);
+        let reader = self.controls.document;
+        unsafe { SetWindowLongPtrW(reader, GWLP_ID, READER as isize) };
+        visible(reader, true);
+        rich_edit::set_wrap(reader, self.word_wrap);
+        self.resize();
+        Some(parked.appearance)
+    }
+
+    fn remember_tab(&mut self) -> bool {
         self.apply_pending_markdown();
         self.finish_zoom();
         self.flush_edit();
@@ -806,7 +899,12 @@ impl App {
             tab.caret = rich_edit::selection(self.controls.document);
         }
         tab.position = rich_edit::position(self.controls.document);
-        tab.trail = mem::take(&mut self.trail);
+        if let Err(error) = self.park_editor() {
+            alert(self.window, &error.to_string());
+            return false;
+        }
+        self.tabs[self.active_tab].trail = mem::take(&mut self.trail);
+        true
     }
 
     fn show_tab(&mut self, index: usize) {
@@ -835,7 +933,9 @@ impl App {
                 alert(self.window, &error);
                 return;
             }
-            self.remember_tab();
+            if !self.remember_tab() {
+                return;
+            }
             self.show_tab(index);
         }
     }
@@ -880,11 +980,12 @@ impl App {
                 return;
             }
         };
-        if let Some(index) = self
-            .tabs
-            .iter()
-            .position(|tab| tab.document.path.as_ref() == Some(&path))
-        {
+        if let Some(index) = self.tabs.iter().position(|tab| {
+            tab.document
+                .path
+                .as_deref()
+                .is_some_and(|p| same_file(p, &path))
+        }) {
             self.switch_tab(index);
             return;
         }
@@ -904,14 +1005,18 @@ impl App {
             self.tabs[self.active_tab] = tab;
             self.show_tab(self.active_tab);
         } else {
-            self.remember_tab();
+            if !self.remember_tab() {
+                return;
+            }
             self.tabs.push(tab);
             self.show_tab(self.tabs.len() - 1);
         }
     }
 
     fn new_tab(&mut self, markdown: bool) {
-        self.remember_tab();
+        if !self.remember_tab() {
+            return;
+        }
         self.tabs
             .push(Tab::new(Rc::new(Document::untitled(markdown))));
         self.show_tab(self.tabs.len() - 1);
@@ -990,7 +1095,9 @@ impl App {
                     );
                 }
                 self.resize();
-                let _ = self.refresh(true);
+                if !self.editable() {
+                    let _ = self.refresh(true);
+                }
             }
             Action::CloseWindow => unsafe {
                 PostMessageW(self.window, WM_CLOSE, 0, 0);
@@ -1717,6 +1824,8 @@ impl App {
             (false, true) => CharRange::default(),
             _ => rich_edit::selection(reader),
         });
+        let resumed = self.resume_editor();
+        let reader = self.controls.document;
         let width_twips = self.document_width_twips();
         let draft = self.tabs[self.active_tab].draft.as_deref();
         rich_edit::read_only(reader, !self.wants_editor());
@@ -1730,25 +1839,45 @@ impl App {
             } else {
                 Vec::new()
             };
-            let selection = old_selection.unwrap_or_default();
+            let selection = old_selection.unwrap_or(self.tabs[self.active_tab].caret);
             self.active_line = (!self.live_lines.is_empty())
                 .then(|| live_markdown::line_at(&self.live_lines, selection.end));
             let palette = self.palette();
-            let styled = self.live_lines.iter().any(live_markdown::Line::formatted)
-                && rich_edit::new_styled_text(
-                    reader,
-                    &self.live_document_rtf(live_rtf::ImportTarget::Document),
-                    palette,
-                )
-                .is_ok();
-            if !styled {
-                rich_edit::new_text(reader, source, palette);
-            }
-            rich_edit::select(reader, selection, false);
-            if styled {
-                self.set_live_typing_style(selection);
-            } else if self.live_lines.iter().any(live_markdown::Line::formatted) {
-                self.show_cached_live();
+            if let Some(appearance) = resumed {
+                rich_edit::select(reader, selection, false);
+                if appearance != self.editor_appearance() {
+                    rich_edit::format_without_undo(reader, || {
+                        rich_edit::set_palette(reader, palette)
+                    });
+                    let formatted: Vec<_> = self
+                        .live_lines
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, line)| line.formatted().then_some(i))
+                        .collect();
+                    self.apply_line_styles(
+                        &formatted,
+                        Some(rich_edit::text_length(reader) as i32),
+                        false,
+                    );
+                }
+            } else {
+                let styled = self.live_lines.iter().any(live_markdown::Line::formatted)
+                    && rich_edit::new_styled_text(
+                        reader,
+                        &self.live_document_rtf(live_rtf::ImportTarget::Document),
+                        palette,
+                    )
+                    .is_ok();
+                if !styled {
+                    rich_edit::new_text(reader, source, palette);
+                }
+                rich_edit::select(reader, selection, false);
+                if styled {
+                    self.set_live_typing_style(selection);
+                } else if self.live_lines.iter().any(live_markdown::Line::formatted) {
+                    self.show_cached_live();
+                }
             }
         } else {
             let source = draft.unwrap_or(&self.document.source);
@@ -1891,8 +2020,15 @@ impl App {
         self.flush_edit();
         let old_editor = self.editable();
         let selection = rich_edit::selection(self.controls.document);
+        let position = rich_edit::position(self.controls.document);
         if old_editor {
             self.tabs[self.active_tab].caret = selection;
+            if mode == MarkdownMode::Reading
+                && let Err(error) = self.park_editor()
+            {
+                alert(self.window, &error.to_string());
+                return;
+            }
         }
         self.tabs[self.active_tab].reading = mode == MarkdownMode::Reading;
         if mode != MarkdownMode::Reading {
@@ -1918,6 +2054,7 @@ impl App {
             if let Err(error) = self.refresh(true) {
                 alert(self.window, &error);
             }
+            rich_edit::set_position(self.controls.document, position);
         }
         unsafe { SetFocus(self.controls.document) };
         self.sync_cursor();
@@ -2497,6 +2634,7 @@ impl App {
                 self.document = Rc::new(document);
                 self.tabs[self.active_tab].document = Rc::clone(&self.document);
                 self.tabs[self.active_tab].draft = None;
+                self.tabs[self.active_tab].editor = None;
                 self.tabs[self.active_tab].caret = CharRange::default();
                 self.tabs[self.active_tab].width = tab_width(&self.document.title);
                 self.reveal_active_tab();
@@ -2539,6 +2677,7 @@ impl App {
         );
         self.animate_revealed_text(before);
         unsafe { SetFocus(reader) };
+        self.sync_cursor();
     }
 
     fn follow(&mut self, range: CharRange) {
@@ -2909,7 +3048,7 @@ impl App {
                         end: selection.start,
                     },
                     reverse,
-                    true,
+                    self.find_wrap,
                 )
             })
         } else {
@@ -3002,6 +3141,17 @@ impl App {
         }
         let down = |key: u16| unsafe { GetKeyState(key as i32) < 0 };
         let key = message.wParam as u16;
+        if message.hwnd == self.controls.document && self.editable() && !down(VK_MENU) {
+            let copy = down(VK_CONTROL) && (key == b'C' as u16 || key == VK_INSERT);
+            let cut =
+                (down(VK_CONTROL) && key == b'X' as u16) || (down(VK_SHIFT) && key == VK_DELETE);
+            if (copy || cut) && rich_edit::copy_special_text(message.hwnd, cut) {
+                if cut {
+                    self.queue_edit();
+                }
+                return true;
+            }
+        }
         if message.hwnd == self.controls.document && !self.editable() && !down(VK_SHIFT) {
             let page = (self.scroll.viewport - self.px(42)).max(self.px(70));
             let distance = match key {
@@ -3185,15 +3335,18 @@ struct Startup {
     active: usize,
     zoom: u32,
     error: Option<String>,
+    session_base: Option<session::Workspace>,
 }
 
 fn startup_tabs(directory: Option<&Path>, separate: bool) -> Startup {
     let mut tabs = Vec::new();
     let mut active = 0;
     let mut zoom = 100;
-    if let Some(workspace) = (!separate).then(|| session::load(directory)).flatten() {
+    let session_base = (!separate).then(|| session::load(directory)).flatten();
+    if let Some(workspace) = &session_base {
         zoom = workspace.zoom.clamp(60, 200) / 10 * 10;
-        for (index, saved) in workspace.tabs.into_iter().enumerate() {
+        let mut path_indices = std::collections::HashMap::<PathBuf, usize>::new();
+        for (index, saved) in workspace.tabs.iter().enumerate() {
             let mut tab = match saved.path() {
                 Some(path) => match Tab::restore(path) {
                     Ok(tab) => tab,
@@ -3205,6 +3358,24 @@ fn startup_tabs(directory: Option<&Path>, separate: bool) -> Startup {
                         .map_or_else(Document::welcome, Document::untitled),
                 )),
             };
+            tab.session_id = saved.id.clone();
+            if let Some(path) = &tab.document.path {
+                // Check same-spelling and case variants from older sessions
+                // without probing unrelated deferred documents or network paths.
+                let key = PathBuf::from(path.to_string_lossy().to_lowercase());
+                if let Some(&other) = path_indices.get(&key)
+                    && tabs
+                        .get(other)
+                        .and_then(|t: &Tab| t.document.path.as_deref())
+                        .is_some_and(|p| same_file(path, p))
+                {
+                    if index == workspace.active {
+                        active = other;
+                    }
+                    continue;
+                }
+                path_indices.insert(key, tabs.len());
+            }
             if index <= workspace.active {
                 active = tabs.len();
             }
@@ -3230,10 +3401,13 @@ fn startup_tabs(directory: Option<&Path>, separate: bool) -> Startup {
     {
         match Document::open(&path) {
             Ok(document) => {
-                let index = if let Some(index) = tabs
-                    .iter()
-                    .position(|tab| tab.document.path == document.path)
-                {
+                let index = if let Some(index) = tabs.iter().position(|tab| {
+                    tab.document
+                        .path
+                        .as_deref()
+                        .zip(document.path.as_deref())
+                        .is_some_and(|(previous, requested)| same_file(previous, requested))
+                }) {
                     if tabs[index].deferred {
                         tabs[index].document = Rc::new(document);
                         tabs[index].deferred = false;
@@ -3260,6 +3434,7 @@ fn startup_tabs(directory: Option<&Path>, separate: bool) -> Startup {
         active,
         zoom,
         error,
+        session_base,
     }
 }
 
@@ -3269,13 +3444,12 @@ fn load_available_tab(
     separate: bool,
 ) -> (usize, Option<String>) {
     let mut error = None;
-    while !tabs.is_empty() {
-        let index = preferred.min(tabs.len() - 1);
+    let first = preferred.min(tabs.len().saturating_sub(1));
+    for index in (first..tabs.len()).chain((0..first).rev()) {
         match tabs[index].load() {
             Ok(()) => return (index, error),
             Err(message) => {
                 error.get_or_insert(message);
-                tabs.remove(index);
             }
         }
     }
@@ -3285,7 +3459,7 @@ fn load_available_tab(
         Document::welcome()
     };
     tabs.push(Tab::new(Rc::new(document)));
-    (0, error)
+    (tabs.len() - 1, error)
 }
 
 fn read_recent_document(directory: Option<&Path>) -> Option<PathBuf> {
@@ -3625,6 +3799,23 @@ unsafe extern "system" fn editor_proc(
     state: usize,
 ) -> LRESULT {
     let app = unsafe { &*(state as *const RefCell<App>) };
+    if matches!(message, WM_COPY | WM_CUT)
+        && rich_edit::copy_special_text(window, message == WM_CUT)
+    {
+        return 0;
+    }
+    if message == WM_PASTE && !rich_edit::is_read_only(window) {
+        rich_edit::plain_paste(window);
+        return 0;
+    }
+    if message == WM_CHAR
+        && (32..=0xffff).contains(&word)
+        && crate::editor_text::encode(word as u16) != word as u16
+        && !rich_edit::is_read_only(window)
+    {
+        rich_edit::replace(window, rich_edit::selection(window), &[word as u16, 0]);
+        return 0;
+    }
     if message == WM_LBUTTONDOWN
         && let Ok(mut app) = app.try_borrow_mut()
     {
@@ -3729,6 +3920,13 @@ unsafe extern "system" fn window_proc(
             return 0;
         }
         WM_DESTROY => {
+            if let Some(state) = app_state
+                && let Ok(mut app) = state.try_borrow_mut()
+            {
+                for tab in &mut app.tabs {
+                    tab.editor = None;
+                }
+            }
             unsafe { PostQuitMessage(0) };
             return 0;
         }
@@ -4072,11 +4270,21 @@ fn window_title(doc: &Document) -> String {
 }
 
 fn same_file(left: &Path, right: &Path) -> bool {
-    left == right
-        || match (fs::canonicalize(left), fs::canonicalize(right)) {
-            (Ok(left), Ok(right)) => left == right,
-            _ => false,
-        }
+    if left == right {
+        return true;
+    }
+    let identity = |path| -> io::Result<_> {
+        let info = file_edit::file_information(&fs::File::open(path)?)?;
+        Ok((
+            info.dwVolumeSerialNumber,
+            info.nFileIndexHigh,
+            info.nFileIndexLow,
+        ))
+    };
+    match (identity(left), identity(right)) {
+        (Ok(a), Ok(b)) if (a.1, a.2) != (0, 0) && (b.1, b.2) != (0, 0) => a == b,
+        _ => fs::canonicalize(left).is_ok_and(|a| fs::canonicalize(right).is_ok_and(|b| a == b)),
+    }
 }
 
 fn alert(window: HWND, text: &str) {
@@ -4204,6 +4412,20 @@ mod settings_tests {
         assert!(!tab.deferred);
         assert_eq!(tab.document.source, "# Opened later 🦀");
         assert!(tab.load().is_ok());
+    }
+
+    #[test]
+    fn unavailable_saved_tab_survives_fallback_and_loads_when_restored() {
+        let path = std::env::temp_dir().join(format!("offline-{}.txt", session::new_tab_id()));
+        let mut tabs = vec![Tab::restore(path.clone()).unwrap()];
+        let (shown, error) = load_available_tab(&mut tabs, 0, false);
+        assert!(error.is_some());
+        assert_eq!(shown, 1);
+        assert!(tabs[0].deferred);
+        fs::write(&path, "back online").unwrap();
+        assert_eq!(load_available_tab(&mut tabs, 0, false).0, 0);
+        assert_eq!(tabs[0].document.source, "back online");
+        fs::remove_file(path).unwrap();
     }
 
     #[test]

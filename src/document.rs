@@ -223,8 +223,14 @@ impl<'a> ReadingHtml<'a> {
                     if let Some(title) = attr(b"title") {
                         write_attribute(&mut output, "title", title);
                     }
+                    if let Some(id) = attr(b"id") {
+                        write_attribute(&mut output, "id", id);
+                    }
                     match name.as_ref() {
                         "a" => {
+                            if let Some(name) = attr(b"name") {
+                                write_attribute(&mut output, "name", name);
+                            }
                             if let Some(href) = attr(b"href") {
                                 write_attribute(&mut output, "href", &self.link_token(href.into()));
                             }
