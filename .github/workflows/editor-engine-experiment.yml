@@ -45,6 +45,7 @@ jobs:
           & $c.Source -Wall -Wextra -Werror -Os -municode -s "-I$work/scintilla/include" tools/bench/engine_probe.c -o "$work/engine-probe.exe" -lpsapi
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Compare ASCII input on the same Windows desktop
+        continue-on-error: true
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'

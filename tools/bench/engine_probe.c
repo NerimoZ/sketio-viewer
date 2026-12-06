@@ -82,6 +82,7 @@ static int child(const wchar_t *mode,const wchar_t *path,int wrap,LONGLONG launc
  HMODULE module=sci?LoadLibraryExW(L"Scintilla.dll",NULL,LOAD_LIBRARY_SEARCH_APPLICATION_DIR):
                     LoadLibraryExW(L"msftedit.dll",NULL,LOAD_LIBRARY_SEARCH_SYSTEM32);
  if(!module)return 3;
+ if(sci)fprintf(stderr,"Scintilla DLL ready; create control.\n");
  HINSTANCE inst=GetModuleHandleW(NULL); WNDCLASSW wc={0};
  wc.lpfnWndProc=wnd;wc.hInstance=inst;wc.lpszClassName=top_class;
  if(!RegisterClassW(&wc))return 4;
@@ -94,11 +95,8 @@ static int child(const wchar_t *mode,const wchar_t *path,int wrap,LONGLONG launc
  if(!host||!ctl)return 5;
  SendMessageW(ctl,WM_SETREDRAW,FALSE,0);
  if(sci){
-   // No styling storage required: the candidate has no syntax styling.
-   LRESULT doc=SendMessageW(ctl,SCI_CREATEDOCUMENT,0,SC_DOCUMENTOPTION_STYLES_NONE);
-   if(!doc)return 8;
-   SendMessageW(ctl,SCI_SETDOCPOINTER,0,doc);
-   SendMessageW(ctl,SCI_RELEASEDOCUMENT,0,doc);
+   /* Use the ordinary document created by the control, including its
+    * native style and undo support. This is diagnostic, not a stripped mode. */
    SendMessageW(ctl,SCI_SETCODEPAGE,SC_CP_UTF8,0);
    SendMessageW(ctl,SCI_STYLESETFONT,STYLE_DEFAULT,(LPARAM)"Segoe UI");
    SendMessageW(ctl,SCI_STYLESETSIZE,STYLE_DEFAULT,11);
@@ -114,10 +112,10 @@ static int child(const wchar_t *mode,const wchar_t *path,int wrap,LONGLONG launc
    wcscpy(cf.szFaceName,L"Segoe UI");
    SendMessageW(ctl,EM_SETCHARFORMAT,SCF_DEFAULT,(LPARAM)&cf);
  }
+ if(sci)fprintf(stderr,"Scintilla control ready; start whole-document load.\n");
  LONGLONG begin=ticks();
  if(sci){
-   SendMessageW(ctl,SCI_ALLOCATE,n,0);
-   SendMessageW(ctl,SCI_ADDTEXT,n,(LPARAM)bytes);
+   SendMessageW(ctl,SCI_SETTEXT,0,(LPARAM)bytes);
    SendMessageW(ctl,SCI_SETUNDOCOLLECTION,1,0);
    SendMessageW(ctl,SCI_SETSAVEPOINT,0,0);
    SendMessageW(ctl,SCI_SETWRAPMODE,wrap?SC_WRAP_WORD:SC_WRAP_NONE,0);
@@ -137,6 +135,7 @@ static int child(const wchar_t *mode,const wchar_t *path,int wrap,LONGLONG launc
  SendMessageW(ctl,WM_SETREDRAW,TRUE,0);
  ShowWindow(host,SW_SHOW);UpdateWindow(host);UpdateWindow(ctl);
  LONGLONG paint=ticks();
+ if(sci)fprintf(stderr,"Scintilla loaded and painted; check full bytes and undo.\n");
  PROCESS_MEMORY_COUNTERS_EX pm={0};pm.cb=sizeof(pm);GetProcessMemoryInfo(GetCurrentProcess(),(PROCESS_MEMORY_COUNTERS*)&pm,sizeof(pm));
  int ok=0;
  if(sci){
