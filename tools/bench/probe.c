@@ -11,6 +11,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <wchar.h>
 static LARGE_INTEGER freq;
 static double now(void) {
@@ -53,11 +54,19 @@ static char *slurp(const wchar_t *f, size_t *n) {
   FILE *x = _wfopen(f, L"rb");
   if (!x)
     return NULL;
-  fseek(x, 0, SEEK_END);
-  *n = ftell(x);
-  rewind(x);
+  if (fseek(x, 0, SEEK_END)) {
+    fclose(x);
+    return NULL;
+  }
+  const long len = ftell(x);
+  if (len < 0 || fseek(x, 0, SEEK_SET)) {
+    fclose(x);
+    return NULL;
+  }
+  *n = (size_t)len;
   char *b = malloc(*n + 1);
   if (!b || fread(b, 1, *n, x) != *n) {
+    free(b);
     fclose(x);
     return NULL;
   }
@@ -83,15 +92,44 @@ static int eq_newlines(const wchar_t *a, const wchar_t *b) {
   }
   return !*a && !*b;
 }
+// For an inactive resumed draft, first prove that the *other* active
+// document loaded in full. Close only that known clean tab to switch.
+static int exact_small(HWND control, const wchar_t *expected) {
+  wchar_t text[16384] = {0};
+  DWORD_PTR ret = 0;
+  return wcslen(expected) < sizeof(text) / sizeof(*text) - 1 &&
+         msg(control, WM_GETTEXT, sizeof(text) / sizeof(*text), (LPARAM)text,
+             8000, &ret) &&
+         eq_newlines(expected, text);
+}
 int wmain(int argc, wchar_t **v) {
-  if (argc != 5) {
-    fprintf(stderr, "probe.exe app.exe fixture.txt repetitions label-id\n");
+  if (argc < 5 || argc > 8 || (argc > 5 && _wtoi(v[3]) != 1)) {
+    fprintf(stderr,
+            "probe.exe app.exe fixture.txt repetitions label "
+            "[profile [expected.txt|--seed-draft [other-active.txt]]]\n");
     return 1;
+  }
+  const int session = argc > 5;
+  const int seed = argc == 7 && !wcscmp(v[6], L"--seed-draft");
+  const int activate = argc == 8;
+  const wchar_t *expected = (argc >= 7 && !seed) ? v[6] : v[2];
+  wchar_t *active_text = NULL;
+  if (activate) {
+    size_t an = 0;
+    char *bytes = slurp(v[7], &an);
+    if (!bytes || an == 0 || an >= 8192)
+      return 2;
+    active_text = calloc(an + 1, sizeof(*active_text));
+    if (!active_text ||
+        !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bytes, (int)an,
+                             active_text, (int)an))
+      return 3;
+    free(bytes);
   }
   QueryPerformanceFrequency(&freq);
   size_t n = 0;
-  char *raw = slurp(v[2], &n);
-  if (!raw || n < 2) {
+  char *raw = slurp(expected, &n);
+  if (!raw || n < 3) {
     fprintf(stderr, "bad fixture\n");
     return 2;
   }
@@ -109,32 +147,52 @@ int wmain(int argc, wchar_t **v) {
   for (int i = 0; i + 1 < len; i++)
     if (original[i] == 13 && original[i + 1] == 10)
       min--;
-  wchar_t temp[MAX_PATH], input[MAX_PATH], name[MAX_PATH], statepath[MAX_PATH];
-  GetTempPathW(MAX_PATH, temp);
-  GetTempFileNameW(temp, L"skb", 0, input);
-  DeleteFileW(input);
-  const wchar_t *ext = wcsrchr(v[2], L'.');
-  if (!ext || wcslen(ext) > 10)
-    return 2;
-  _snwprintf(name, MAX_PATH, L"%ls%ls", input, ext);
-  _snwprintf(statepath, MAX_PATH, L"%ls.state", input);
-  CreateDirectoryW(statepath, NULL);
-  SetEnvironmentVariableW(L"LOCALAPPDATA", statepath);
+  wchar_t temp[MAX_PATH], input[MAX_PATH], name_buf[MAX_PATH],
+      statepath[MAX_PATH];
+  const wchar_t *name = v[2];
+  if (session) {
+    if (!SetEnvironmentVariableW(L"LOCALAPPDATA", v[5]))
+      return 4;
+  } else {
+    if (!GetTempPathW(MAX_PATH, temp) ||
+        !GetTempFileNameW(temp, L"skb", 0, input))
+      return 4;
+    DeleteFileW(input);
+    const wchar_t *ext = wcsrchr(v[2], L'.');
+    if (!ext || wcslen(ext) > 10)
+      return 2;
+    if (_snwprintf(name_buf, MAX_PATH, L"%ls%ls", input, ext) < 0 ||
+        _snwprintf(statepath, MAX_PATH, L"%ls.state", input) < 0 ||
+        !CreateDirectoryW(statepath, NULL) ||
+        !SetEnvironmentVariableW(L"LOCALAPPDATA", statepath))
+      return 4;
+    name = name_buf;
+  }
   int failed = 0;
   for (int run = 0; run < _wtoi(v[3]); run++) {
     int ok = 0;
     DWORD_PTR ret = 0;
-    FILE *o = _wfopen(name, L"wb");
-    if (!o)
-      return 4;
-    fwrite(raw, 1, n, o);
-    fclose(o);
+    if (!session) {
+      FILE *o = _wfopen(name, L"wb");
+      if (!o)
+        return 4;
+      const size_t wrote = fwrite(raw, 1, n, o);
+      if (fclose(o) || wrote != n)
+        return 4;
+    }
     wchar_t command[32768];
-    _snwprintf(command, 32768, L"\"%ls\" --new-window \"%ls\"", v[1], name);
+    const int written =
+        session && !seed
+            ? _snwprintf(command, 32768, L"\"%ls\"", v[1])
+            : _snwprintf(command, 32768, L"\"%ls\" --new-window \"%ls\"", v[1],
+                         name);
+    if (written < 0 || written >= 32767)
+      return 4;
     STARTUPINFOW si = {0};
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi = {0};
     double t = now(), window = -1, ready = -1, save = -1;
+    double activate_start = -1, switch_ms = -1;
     size_t ws = 0, peak = 0;
     if (!CreateProcessW(v[1], command, NULL, NULL, FALSE, 0, NULL, NULL, &si,
                         &pi)) {
@@ -151,6 +209,17 @@ int wmain(int argc, wchar_t **v) {
       }
       if (s.w && !s.e)
         EnumChildWindows(s.w, child, (LPARAM)&s);
+      if (activate && activate_start < 0) {
+        if (s.e && exact_small(s.e, active_text)) {
+          ready = now() - t;
+          activate_start = now();
+          if (!msg(s.w, WM_COMMAND, 120, 0, 180000, &ret))
+            break;
+          s.e = NULL;
+        }
+        Sleep(2);
+        continue;
+      }
       if (s.e && msg(s.e, WM_GETTEXTLENGTH, 0, 0, 180000, &ret) &&
           ret >= (DWORD)min) {
         double candidate = now() - t;
@@ -182,7 +251,10 @@ int wmain(int argc, wchar_t **v) {
             continue;
           }
         }
-        ready = candidate;
+        if (activate)
+          switch_ms = candidate + t - activate_start;
+        else
+          ready = candidate;
         ok = 1;
         break;
       }
@@ -195,7 +267,10 @@ int wmain(int argc, wchar_t **v) {
                            sizeof(pm));
       ws = pm.WorkingSetSize;
       peak = pm.PeakPagefileUsage;
-      {
+      if (seed) {
+        ok = msg(s.e, EM_SETSEL, 2, 3, 20000, &ret) &&
+             msg(s.e, EM_REPLACESEL, TRUE, (LPARAM)L"D", 30000, &ret);
+      } else {
         double e = now();
         // Replace first ASCII char without changing file length, then prove the
         // entire tail survives.
@@ -229,15 +304,29 @@ int wmain(int argc, wchar_t **v) {
         }
       }
     }
-    printf("run,%ls,%zu,%d,%.3f,%.3f,%.3f,%zu,%zu,%d\n", v[4], n, run, window,
-           ready, save, ws, peak, ok);
-    fflush(stdout);
     if (s.w && ok)
       PostMessageW(s.w, WM_CLOSE, 0, 0);
-    if (!ok || WaitForSingleObject(pi.hProcess, 3000) == WAIT_TIMEOUT) {
+    const DWORD wait =
+        ok ? WaitForSingleObject(pi.hProcess, seed ? 60000 : 3000)
+           : WAIT_TIMEOUT;
+    if (wait != WAIT_OBJECT_0) {
       TerminateProcess(pi.hProcess, 1);
       WaitForSingleObject(pi.hProcess, 3000);
+      if (seed)
+        ok = 0;
     }
+    if (seed && ok) {
+      size_t untouched = 0;
+      char *bytes = slurp(name, &untouched);
+      ok = bytes && untouched == n && !memcmp(bytes, raw, n);
+      free(bytes);
+    }
+    printf("run,%ls,%zu,%d,%.3f,%.3f,%.3f,%zu,%zu,%d", v[4], n, run, window,
+           ready, save, ws, peak, ok);
+    if (session)
+      printf(",%.3f", switch_ms);
+    putchar('\n');
+    fflush(stdout);
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
     if (!ok) {
@@ -245,7 +334,9 @@ int wmain(int argc, wchar_t **v) {
       break;
     }
   }
-  DeleteFileW(name);
+  if (!session)
+    DeleteFileW(name);
+  free(active_text);
   free(buf);
   free(original);
   free(raw);

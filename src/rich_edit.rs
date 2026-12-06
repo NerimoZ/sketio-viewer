@@ -204,18 +204,112 @@ fn normalize_search_units(text: &mut [u16]) {
 
 fn get_text(control: HWND, flags: u32) -> String {
     let mut text = get_text_units(control, flags);
-    if is_read_only(control) {
-        normalize_newlines(&mut text);
+    source_from_units(&mut text, is_read_only(control))
+}
+
+fn source_from_units(text: &mut [u16], read_only: bool) -> String {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(ascii) = fast_ascii_source(text, read_only) {
+        return ascii;
+    }
+    if read_only {
+        normalize_newlines(text);
     } else {
-        normalize_source_units(&mut text);
+        normalize_source_units(text);
     }
     if text.iter().all(|&unit| unit < 128) {
         let bytes = text.iter().map(|&unit| unit as u8).collect();
         // Every element above was checked to be ASCII.
         unsafe { String::from_utf8_unchecked(bytes) }
     } else {
-        String::from_utf16_lossy(&text)
+        String::from_utf16_lossy(text)
     }
+}
+
+/// Convert the ordinary large ASCII case without modifying or rescanning the
+/// UTF-16 snapshot. Keep a substantial ASCII prefix when Unicode appears
+/// late, so a single unusual character does not force a second full pass.
+#[cfg(target_arch = "x86_64")]
+fn fast_ascii_source(text: &mut [u16], read_only: bool) -> Option<String> {
+    use std::arch::x86_64::*;
+
+    let eligible = |&unit: &u16| unit < 128 && (read_only || !matches!(unit, 8 | 10));
+    // Unicode often appears early. Don't reserve a document-sized ASCII
+    // output for such input; small strings are already cheap to normalize.
+    if text.len() < 128 || !text[..64].iter().all(eligible) {
+        return None;
+    }
+    let (chunks, tail) = text.as_chunks::<16>();
+    let mut bytes = Vec::<u8>::with_capacity(text.len().saturating_add(16));
+    let mut prefix = 0;
+    // SAFETY: SSE2 is a baseline x86_64 feature. Each unaligned pointer
+    // reads 8 u16 units from a full 16-unit chunk. The written bytes fit
+    // in the reserved capacity; length is set only after every block succeeds.
+    unsafe {
+        let outside_ascii = _mm_set1_epi16(!127);
+        let zero = _mm_setzero_si128();
+        let cr = _mm_set1_epi16(13);
+        let difference = _mm_set1_epi16(3);
+        let projection_8 = _mm_set1_epi16(8);
+        let projection_10 = _mm_set1_epi16(10);
+        let project = |units| {
+            if read_only {
+                zero
+            } else {
+                _mm_or_si128(
+                    _mm_cmpeq_epi16(units, projection_8),
+                    _mm_cmpeq_epi16(units, projection_10),
+                )
+            }
+        };
+        let normalize =
+            |units| _mm_sub_epi16(units, _mm_and_si128(_mm_cmpeq_epi16(units, cr), difference));
+        let dest = bytes.as_mut_ptr();
+        for chunk in chunks {
+            let at = chunk.as_ptr();
+            let a = _mm_loadu_si128(at.cast());
+            let b = _mm_loadu_si128(at.add(8).cast());
+            let wide = _mm_and_si128(_mm_or_si128(a, b), outside_ascii);
+            let invalid = _mm_or_si128(wide, _mm_or_si128(project(a), project(b)));
+            if _mm_movemask_epi8(_mm_cmpeq_epi16(invalid, zero)) != 0xffff {
+                break;
+            }
+            _mm_storeu_si128(
+                dest.add(prefix).cast(),
+                _mm_packus_epi16(normalize(a), normalize(b)),
+            );
+            prefix += 16;
+        }
+        bytes.set_len(prefix);
+    }
+    if prefix == chunks.len() * 16 {
+        let eligible_tail = tail.iter().take_while(|unit| eligible(unit));
+        bytes.extend(eligible_tail.map(|&unit| if unit == 13 { 10 } else { unit as u8 }));
+        prefix = bytes.len();
+    }
+    // Avoid allocating both strings or decode state for documents whose first
+    // Unicode character is relatively early; let the existing route handle it.
+    if prefix != text.len() && prefix < text.len() - text.len() / 4 {
+        return None;
+    }
+    // SAFETY: all bytes that were retained came from an ASCII-validated
+    // block/tail; CR normalization cannot write a non-ASCII byte.
+    let mut output = unsafe { String::from_utf8_unchecked(bytes) };
+    let suffix = &mut text[prefix..];
+    if !suffix.is_empty() {
+        // The validated prefix contains no surrogate; this split cannot
+        // change which high/low pairs or projection symbols decode together.
+        if read_only {
+            normalize_newlines(suffix);
+        } else {
+            normalize_source_units(suffix);
+        }
+        output.extend(
+            char::decode_utf16(suffix.iter().copied())
+                .map(|r| r.unwrap_or(char::REPLACEMENT_CHARACTER)),
+        );
+    }
+    Some(output)
 }
 
 fn normalize_source_units(text: &mut [u16]) {
@@ -1083,6 +1177,58 @@ mod tests {
     }
 
     #[test]
+    fn large_source_snapshot_preserves_projection_and_newlines() {
+        for locked in [false, true] {
+            for unit in 0..=127 {
+                for &at in &[0, 63, 64, 78, 79, 80, 127, 128, 132] {
+                    let mut sample = [b'q' as u16; 133];
+                    sample[4] = 13;
+                    sample[at] = unit;
+                    assert_snapshot_matches_normalization(&mut sample, locked);
+                }
+            }
+
+            // Symbols that trigger or resemble the reversible projection,
+            // including surrogate pairs where the high surrogate happens to be
+            // an escape when unpaired.
+            for pair in [
+                [0x00e9, 0x4e16],
+                [0xd800, 0xdc00],
+                [0xd83e, 0xdd80],
+                [0xd800, 13],
+                [0xd801, 13],
+                [0xd802, 13],
+                [0xd810, 0xd830],
+                [0xdc00, 13],
+                [0xfff9, 0xfffc],
+                [0xfdd0, 0xffff],
+            ] {
+                for slot in 62..132 {
+                    let mut sample = [b'q' as u16; 133];
+                    sample[3] = 13;
+                    sample[slot..slot + 2].copy_from_slice(&pair);
+                    assert_snapshot_matches_normalization(&mut sample, locked);
+                }
+                let mut late = vec![b'q' as u16; 8197];
+                late[4096] = 13;
+                late[8191..8193].copy_from_slice(&pair);
+                assert_snapshot_matches_normalization(&mut late, locked);
+            }
+        }
+    }
+
+    fn assert_snapshot_matches_normalization(sample: &mut [u16], locked: bool) {
+        let mut reference = sample.to_vec();
+        if locked {
+            normalize_newlines(&mut reference);
+        } else {
+            normalize_source_units(&mut reference);
+        }
+        let reference = String::from_utf16_lossy(&reference);
+        assert_eq!(source_from_units(sample, locked), reference);
+    }
+
+    #[test]
     fn unicode_line_separators_keep_distinct_source_values_and_visible_line_breaks() {
         let _ui = native_ui();
         let control = unsafe {
@@ -1290,81 +1436,101 @@ mod tests {
 
     /// Native experiment only: cargo test --release compare_native_plain_import
     /// -- --ignored --nocapture --test-threads=1
-    /// Full text, native layout, paint and the tail are verified; loader and
-    /// process startup are measured separately by tools/bench/run-native.ps1.
+    /// Uses an editable control, hidden before import like actual startup.
     #[test]
     #[ignore = "explicit native RichEdit import comparison"]
     fn compare_native_plain_import() {
         use windows_sys::Win32::Graphics::Gdi::UpdateWindow;
-        use windows_sys::Win32::UI::Controls::EM_GETLINECOUNT;
         use windows_sys::Win32::UI::WindowsAndMessaging::{SW_SHOWNOACTIVATE, ShowWindow};
 
         let _ui = native_ui();
-        let palette = Palette::new(false);
-        let control = unsafe {
-            CreateWindowExW(
-                0,
-                wide(CLASS).as_ptr(),
-                ptr::null(),
-                WS_POPUP | STYLE,
-                0,
-                0,
-                640,
-                380,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                ptr::null_mut(),
-                ptr::null(),
-            )
+        let palette = Palette::new(true);
+        // A fresh control prevents mode/style/undo changes leaking into other samples.
+        let make_control = || -> HWND {
+            let control = unsafe {
+                CreateWindowExW(
+                    0,
+                    wide(CLASS).as_ptr(),
+                    ptr::null(),
+                    WS_POPUP | STYLE,
+                    0,
+                    0,
+                    640,
+                    380,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null(),
+                )
+            };
+            assert!(!control.is_null());
+            read_only(control, false);
+            assert!(!is_read_only(control));
+            set_palette(control, palette);
+            unsafe {
+                SendMessageW(
+                    control,
+                    WM_USER + 53,
+                    0,
+                    crate::document::DOCUMENT_LIMIT as LPARAM,
+                );
+                SendMessageW(control, EM_SETEVENTMASK, 0, 0);
+            }
+            control
         };
-        assert!(!control.is_null());
-        unsafe { ShowWindow(control, SW_SHOWNOACTIVATE) };
-
-        #[repr(C)]
-        struct SetText {
-            flags: u32,
-            code_page: u32,
-        }
 
         let paths = [
             "RTF",
             "UTF8-stream",
             "UTF16-WM",
-            "UTF8-SETEX",
-            "UTF8-frozen",
+            "UTF16-stream",
+            "UTF16-SETEX-plain",
+            "RTF-TOM-freeze",
+            "RTF-redraw-off",
         ];
-        for (label, line, size) in [
+        for (label, prefix, line, size) in [
             (
                 "typical-ascii",
+                "ABC\r\n",
                 "Literal log line C:\\path {123456} [99]\r\n",
                 16 << 20,
             ),
             (
                 "mixed-unicode",
+                "ABC\r\n",
                 "Русский, 中文, 🦀, café, e\u{301}.\r\n",
                 4 << 20,
             ),
-            // Single logical line except for the tail marker. Keep it bounded
-            // so a pathological native reflow does not starve the whole run.
-            ("wrapped-long-line", "🦀 café e\u{301} 中文 ", 256 << 10),
+            (
+                "wrapped-long-line",
+                "ABC ",
+                "🦀 café e\u{301} 中文 ",
+                16 << 10,
+            ),
+            // Detect an API that interprets a literal RTF-looking plain file.
+            (
+                "rtf-looking-source",
+                "{\\rtf1 ",
+                "literal {\\b text}\\plain\t e\u{301}\r\n\r",
+                16 << 10,
+            ),
         ] {
-            let text = format!("{}\r\nEOF", line.repeat((size - 5) / line.len()));
+            let text = format!(
+                "{prefix}{}\r\nEOF",
+                line.repeat((size - prefix.len() - 5) / line.len())
+            );
             let expected = crate::file_edit::normalized(&text);
             let length = expected.encode_utf16().count();
-            let mut times: [Vec<f64>; 5] = Default::default();
+            let tail = CharRange {
+                start: length as i32 - 1,
+                end: length as i32,
+            };
+            let mut medians: Vec<[Vec<f64>; 3]> =
+                (0..paths.len()).map(|_| Default::default()).collect();
             for round in 0..3 {
                 for step in 0..paths.len() {
                     let path = (step + round) % paths.len();
-                    unsafe {
-                        SendMessageW(control, WM_SETTEXT, 0, wide("").as_ptr() as LPARAM);
-                        SendMessageW(
-                            control,
-                            WM_USER + 53,
-                            0,
-                            crate::document::DOCUMENT_LIMIT as LPARAM,
-                        );
-                    }
-                    set_palette(control, palette);
+                    let control = make_control();
                     let started = std::time::Instant::now();
                     let loaded = match path {
                         0 => stream_plain_rtf(control, &text, palette),
@@ -1373,81 +1539,141 @@ mod tests {
                                 && stream_in(control, &text, SF_TEXT_UTF8).is_ok()
                         }
                         2 => {
-                            let units = wide(&*crate::file_edit::normalized(&text));
+                            let units = wide(&*expected);
                             unsafe {
                                 SendMessageW(control, WM_SETTEXT, 0, units.as_ptr() as LPARAM) != 0
                             }
                         }
-                        3 => {
-                            // This API autodetects RTF. Ineligible when the input
-                            // starts with its signature, byte order mark, or NUL.
-                            let mut bytes = crate::file_edit::normalized(&text)
-                                .into_owned()
-                                .into_bytes();
-                            bytes.push(0);
+                        3 => can_stream_plain(&text) && stream_native_utf16(control, &expected),
+                        4 => {
+                            #[repr(C)]
+                            struct SetText {
+                                flags: u32,
+                                code_page: u32,
+                            }
+                            const ST_UNICODE: u32 = 0x08;
+                            const ST_PLAINTEXTONLY: u32 = 0x20;
+                            let units = wide(&*expected);
                             let request = SetText {
-                                flags: 0,
-                                code_page: 65001,
+                                flags: ST_UNICODE | ST_PLAINTEXTONLY,
+                                code_page: 1200,
                             };
                             unsafe {
                                 SendMessageW(
                                     control,
-                                    WM_USER + 97, // EM_SETTEXTEX
+                                    WM_USER + 97,
                                     ptr::from_ref(&request) as WPARAM,
-                                    bytes.as_ptr() as LPARAM,
+                                    units.as_ptr() as LPARAM,
                                 ) == 1
                             }
                         }
-                        4 => {
+                        5 => {
                             let mut loaded = false;
                             format_without_undo(control, || {
-                                loaded = can_stream_plain(&text)
-                                    && stream_in(control, &text, SF_TEXT_UTF8).is_ok()
+                                loaded = stream_plain_rtf(control, &text, palette)
                             });
                             loaded
                         }
+                        6 => unsafe {
+                            SendMessageW(control, WM_SETREDRAW, 0, 0);
+                            let loaded = stream_plain_rtf(control, &text, palette);
+                            SendMessageW(control, WM_SETREDRAW, 1, 0);
+                            loaded
+                        },
                         _ => unreachable!(),
                     };
-                    unsafe { UpdateWindow(control) };
-                    let import_and_paint = started.elapsed();
-                    // Request complete layout and inspect the last paragraph too:
-                    // measuring only the first screen can hide tail-layout costs.
-                    unsafe { SendMessageW(control, EM_GETLINECOUNT, 0, 0) };
-                    let tail = CharRange {
-                        start: length as i32 - 1,
-                        end: length as i32,
+                    unsafe { SendMessageW(control, 0x00cd, 0, 0) }; // EM_EMPTYUNDOBUFFER
+                    let import_ms = started.elapsed().as_secs_f64() * 1000.0;
+                    unsafe {
+                        ShowWindow(control, SW_SHOWNOACTIVATE);
+                        UpdateWindow(control);
                     };
+                    let paint_ms = started.elapsed().as_secs_f64() * 1000.0;
+                    // Go straight to the tail before reading the complete document.
                     select(control, tail, true);
-                    let tail_reachable =
-                        selection(control) == tail && char_position(control, tail.start).is_some();
-                    let ms = started.elapsed().as_secs_f64() * 1000.0;
+                    let tail_reachable = selection(control) == tail
+                        && char_position(control, tail.start).is_some()
+                        && get_text(control, 2) == "F"; // GT_SELECTION
+                    let tail_ms = started.elapsed().as_secs_f64() * 1000.0;
                     let exact = loaded
                         && tail_reachable
                         && text_length(control) == length
                         && source(control) == expected;
-                    if path == 0 {
-                        assert!(exact, "Production RTF path changed {label}");
+                    let clean_undo = !has_history(control);
+                    let mut appearance: CharFormat = unsafe { mem::zeroed() };
+                    appearance.size = size_of::<CharFormat>() as u32;
+                    select(control, CharRange { start: 0, end: 1 }, false);
+                    unsafe {
+                        SendMessageW(
+                            control,
+                            WM_USER + 58,
+                            SCF_SELECTION,
+                            ptr::from_mut(&mut appearance) as LPARAM,
+                        );
                     }
+                    let style_ok = appearance.text_color == palette.ink && appearance.height > 0;
+                    let undo_ok = if exact && clean_undo {
+                        replace(control, tail, &wide("Z"));
+                        select(control, tail, false);
+                        let edited = get_text(control, 2) == "Z";
+                        let undone = rich_edit_test_undo(control) != 0;
+                        select(control, tail, false);
+                        edited && undone && get_text(control, 2) == "F"
+                    } else {
+                        false
+                    };
+                    let valid = exact && style_ok && undo_ok && !is_read_only(control);
                     println!(
-                        "{label} {} bytes {}: first paint {:.1} ms, with full layout {ms:.1} ms, exact={exact}",
+                        "{label} {} bytes {}: import={import_ms:.1} ms paint={paint_ms:.1} ms tail={tail_ms:.1} ms exact={exact} style={style_ok} undo={undo_ok}",
                         text.len(),
                         paths[path],
-                        import_and_paint.as_secs_f64() * 1000.0,
                     );
-                    if round != 0 && exact {
-                        times[path].push(ms);
+                    unsafe { DestroyWindow(control) };
+                    if path == 0 {
+                        assert!(valid, "Production RTF path changed {label}");
+                    }
+                    if round != 0 && valid {
+                        medians[path][0].push(import_ms);
+                        medians[path][1].push(paint_ms);
+                        medians[path][2].push(tail_ms);
                     }
                 }
             }
-            for (path, samples) in times.iter_mut().enumerate() {
-                samples.sort_by(f64::total_cmp);
-                if samples.len() == 2 {
-                    let median = (samples[0] + samples[1]) / 2.0;
-                    println!("{label} {} full-layout median: {median:.1} ms", paths[path]);
+            for (path, samples) in medians.iter().enumerate() {
+                if samples[0].len() == 2 {
+                    let median = |index: usize| (samples[index][0] + samples[index][1]) / 2.0;
+                    println!(
+                        "{label} {} median: import={:.1} ms, paint={:.1} ms, tail={:.1} ms",
+                        paths[path],
+                        median(0),
+                        median(1),
+                        median(2),
+                    );
                 }
             }
         }
-        unsafe { DestroyWindow(control) };
+    }
+
+    fn stream_native_utf16(control: HWND, text: &str) -> bool {
+        const SF_TEXT: WPARAM = 0x0001;
+        const SF_UNICODE: WPARAM = 0x0010;
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let mut remaining = units.as_slice();
+        stream_from(control, SF_TEXT | SF_UNICODE, &mut |output| {
+            let mut n = remaining.len().min(output.len() / 2);
+            // Callback boundaries must not split a surrogate pair.
+            if n > 0 && n < remaining.len() && matches!(remaining[n - 1], 0xd800..=0xdbff) {
+                n -= 1;
+            }
+            let (now, later) = remaining.split_at(n);
+            remaining = later;
+            // Windows is little-endian. No terminator for a sized stream.
+            let bytes = unsafe { slice::from_raw_parts(now.as_ptr().cast::<u8>(), n * 2) };
+            output[..bytes.len()].write_copy_of_slice(bytes);
+            bytes.len()
+        })
+        .is_ok()
+            && remaining.is_empty()
     }
 
     fn rich_edit_test_undo(control: HWND) -> isize {

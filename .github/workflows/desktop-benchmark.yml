@@ -43,16 +43,38 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo +stable build --manifest-path candidate/Cargo.toml --release --locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Compile the installer when Inno Setup is available
+        shell: pwsh
+        run: |
+          $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6/ISCC.exe'
+          if (Test-Path -LiteralPath $iscc) {
+            Push-Location candidate
+            try {
+              $meta = cargo +stable metadata --no-deps --locked --format-version 1 | ConvertFrom-Json
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              & $iscc "/DAppVersion=$($meta.packages[0].version)" installer/SketioViewer.iss
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            } finally { Pop-Location }
+          } else {
+            Write-Host 'No Inno Setup compiler on this runner. Portable viewer is tested below.'
+          }
       - name: Check text formats and draft recovery through the desktop app
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           & ./candidate/tools/qa/run-workspace.ps1 -Candidate candidate/target/release/SketioViewer.exe
       - name: Compare native Windows startup and full-document read/edit/save
+        id: process-bench
+        continue-on-error: true
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          & ./candidate/tools/bench/run-native.ps1 -Baseline baseline/target/release/SketioViewer.exe -Candidate candidate/target/release/SketioViewer.exe -OutDir (Join-Path $env:RUNNER_TEMP 'sketio-bench') -Runs 7 -Extended
+          & ./candidate/tools/bench/run-native.ps1 -Baseline baseline/target/release/SketioViewer.exe -Candidate candidate/target/release/SketioViewer.exe -OutDir (Join-Path $env:RUNNER_TEMP 'sketio-bench') -Runs 7 -Extended -Trace -FailOnRegression
+      - name: Compare no-argument session and draft restoration
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & ./candidate/tools/bench/run-session.ps1 -Baseline baseline/target/release/SketioViewer.exe -Candidate candidate/target/release/SketioViewer.exe -Probe (Join-Path $env:RUNNER_TEMP 'sketio-bench/sketio-probe.exe') -OutDir (Join-Path $env:RUNNER_TEMP 'sketio-session') -Runs 3
       - name: Upload measurements only
         uses: actions/upload-artifact@v4
         if: always()
@@ -61,4 +83,11 @@ jobs:
           path: |
             ${{ runner.temp }}/sketio-bench/samples.csv
             ${{ runner.temp }}/sketio-bench/summary.json
+            ${{ runner.temp }}/sketio-bench/startup-large.trace
+            ${{ runner.temp }}/sketio-session/session-samples.csv
+            ${{ runner.temp }}/sketio-session/session-summary.json
           if-no-files-found: warn
+      - name: Enforce native benchmark verdict
+        if: always() && steps.process-bench.outcome == 'failure'
+        shell: pwsh
+        run: throw 'Native benchmark failed. See its logs and uploaded measurements.'

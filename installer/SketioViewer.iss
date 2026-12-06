@@ -72,6 +72,10 @@ Root: HKCU; Subkey: "{#CapabilitiesKey}"; ValueType: string; ValueName: "Applica
 Root: HKCU; Subkey: "{#CapabilitiesKey}\FileAssociations"; ValueType: string; ValueName: ".md"; ValueData: "{#MarkdownClass}"
 Root: HKCU; Subkey: "{#CapabilitiesKey}\FileAssociations"; ValueType: string; ValueName: ".markdown"; ValueData: "{#MarkdownClass}"
 Root: HKCU; Subkey: "{#CapabilitiesKey}\FileAssociations"; ValueType: string; ValueName: ".txt"; ValueData: "{#TextClass}"
+Root: HKCU; Subkey: "{#CapabilitiesKey}\FileAssociations"; ValueType: string; ValueName: ".log"; ValueData: "{#TextClass}"
+Root: HKCU; Subkey: "{#CapabilitiesKey}\FileAssociations"; ValueType: string; ValueName: ".ini"; ValueData: "{#TextClass}"
+Root: HKCU; Subkey: "{#CapabilitiesKey}\FileAssociations"; ValueType: string; ValueName: ".cfg"; ValueData: "{#TextClass}"
+Root: HKCU; Subkey: "{#CapabilitiesKey}\FileAssociations"; ValueType: string; ValueName: ".json"; ValueData: "{#TextClass}"
 
 Root: HKCU; Subkey: "Software\Classes\{#MarkdownClass}"; ValueType: string; ValueData: "Markdown document"; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Classes\{#MarkdownClass}\DefaultIcon"; ValueType: string; ValueData: "{app}\{#DocumentIcon},0"
@@ -83,6 +87,10 @@ Root: HKCU; Subkey: "Software\Classes\{#TextClass}\shell\open\command"; ValueTyp
 Root: HKCU; Subkey: "Software\Classes\.md\OpenWithProgids"; ValueType: string; ValueName: "{#MarkdownClass}"; ValueData: ""; Flags: uninsdeletevalue
 Root: HKCU; Subkey: "Software\Classes\.markdown\OpenWithProgids"; ValueType: string; ValueName: "{#MarkdownClass}"; ValueData: ""; Flags: uninsdeletevalue
 Root: HKCU; Subkey: "Software\Classes\.txt\OpenWithProgids"; ValueType: string; ValueName: "{#TextClass}"; ValueData: ""; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\.log\OpenWithProgids"; ValueType: string; ValueName: "{#TextClass}"; ValueData: ""; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\.ini\OpenWithProgids"; ValueType: string; ValueName: "{#TextClass}"; ValueData: ""; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\.cfg\OpenWithProgids"; ValueType: string; ValueName: "{#TextClass}"; ValueData: ""; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\.json\OpenWithProgids"; ValueType: string; ValueName: "{#TextClass}"; ValueData: ""; Flags: uninsdeletevalue
 
 Root: HKCU; Subkey: "{#AppClasses}"; ValueType: string; ValueName: "FriendlyAppName"; ValueData: "{#AppName}"; Flags: uninsdeletekey
 Root: HKCU; Subkey: "{#AppClasses}\DefaultIcon"; ValueType: string; ValueData: "{app}\{#DocumentIcon},0"
@@ -90,3 +98,7 @@ Root: HKCU; Subkey: "{#AppClasses}\shell\open\command"; ValueType: string; Value
 Root: HKCU; Subkey: "{#AppClasses}\SupportedTypes"; ValueType: string; ValueName: ".md"; ValueData: ""
 Root: HKCU; Subkey: "{#AppClasses}\SupportedTypes"; ValueType: string; ValueName: ".markdown"; ValueData: ""
 Root: HKCU; Subkey: "{#AppClasses}\SupportedTypes"; ValueType: string; ValueName: ".txt"; ValueData: ""
+Root: HKCU; Subkey: "{#AppClasses}\SupportedTypes"; ValueType: string; ValueName: ".log"; ValueData: ""
+Root: HKCU; Subkey: "{#AppClasses}\SupportedTypes"; ValueType: string; ValueName: ".ini"; ValueData: ""
+Root: HKCU; Subkey: "{#AppClasses}\SupportedTypes"; ValueType: string; ValueName: ".cfg"; ValueData: ""
+Root: HKCU; Subkey: "{#AppClasses}\SupportedTypes"; ValueType: string; ValueName: ".json"; ValueData: ""

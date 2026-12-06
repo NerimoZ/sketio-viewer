@@ -4,7 +4,9 @@ param([Parameter(Mandatory)][string]$Baseline,
       [Parameter(Mandatory)][string]$Candidate,
       [string]$OutDir = (Join-Path ([IO.Path]::GetTempPath()) ("sketio-bench-" + [Guid]::NewGuid())),
       [ValidateRange(1,50)][int]$Runs = 7,
-      [switch]$Extended)
+      [switch]$Extended,
+      [switch]$Trace,
+      [switch]$FailOnRegression)
 $ErrorActionPreference = 'Stop'
 $Baseline = (Resolve-Path -LiteralPath $Baseline).Path
 $Candidate = (Resolve-Path -LiteralPath $Candidate).Path
@@ -82,9 +84,44 @@ $summary=@($rows | Group-Object fixture,build | ForEach-Object {
     full_ready_ms=Median @($_.Group | ForEach-Object {[double]::Parse($_.full_ready_ms,[cultureinfo]::InvariantCulture)});
     edit_save_ms=Median @($_.Group | ForEach-Object {[double]::Parse($_.edit_save_ms,[cultureinfo]::InvariantCulture)})}
 })
-@{results=$summary; baseline_bytes=(Get-Item $Baseline).Length; candidate_bytes=(Get-Item $Candidate).Length;
+$verdict = @(foreach ($name in @('medium.txt','large.txt')) {
+    $base = @($rows | Where-Object {$_.fixture -eq $name -and $_.build -eq 'baseline'})
+    $candidateRows = @($rows | Where-Object {$_.fixture -eq $name -and $_.build -eq 'candidate'})
+    $deltas = @(); $ratios = @()
+    foreach ($b in $base) {
+        $match = @($candidateRows | Where-Object {$_.pass -eq $b.pass})
+        if ($match.Count -ne 1) { throw "Missing or ambiguous paired sample for $name, pass $($b.pass)." }
+        $oldMs = [double]::Parse($b.full_ready_ms,[cultureinfo]::InvariantCulture)
+        $newMs = [double]::Parse($match[0].full_ready_ms,[cultureinfo]::InvariantCulture)
+        if ($oldMs -le 0 -or $newMs -le 0) { throw "Invalid full-ready sample: $name" }
+        $deltas += $newMs-$oldMs
+        $ratios += $newMs/$oldMs
+    }
+    if ($deltas.Count -ne $Runs -or $candidateRows.Count -ne $Runs) { throw "Incomplete paired comparison: $name" }
+    $delta = Median $deltas
+    $ratio = Median $ratios
+    [pscustomobject]@{fixture=$name;n=$deltas.Count;median_paired_delta_ms=$delta;
+                      median_paired_ratio=$ratio;regressed=($delta -gt 15 -and $ratio -gt 1.15)}
+})
+@{results=$summary; regression_gate=$verdict; baseline_bytes=(Get-Item $Baseline).Length; candidate_bytes=(Get-Item $Candidate).Length;
 baseline_sha256=(Get-FileHash $Baseline).Hash; candidate_sha256=(Get-FileHash $Candidate).Hash;
 os=[Environment]::OSVersion.VersionString; cpu=(Get-CimInstance Win32_Processor | Select-Object -First 1 -ExpandProperty Name);
+logical_processors=[Environment]::ProcessorCount; runner_image=$env:ImageOS; runner_image_version=$env:ImageVersion;
 method='Alternating per fixture after warmup. Fresh process, warm filesystem cache; visible window and full document text verified; edit/save verified byte-for-byte.'} |
  ConvertTo-Json -Depth 5 | Set-Content -Encoding utf8 (Join-Path $OutDir 'summary.json')
 $summary | Format-Table
+
+$verdict | Format-Table
+if ($Trace) {
+    $traceFile = Join-Path $OutDir 'startup-large.trace'
+    $previous = $env:SKETIO_TRACE_STARTUP
+    try {
+        $env:SKETIO_TRACE_STARTUP = $traceFile
+        & $probe $Candidate (Join-Path $OutDir 'large.txt') 1 trace | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'Diagnostic startup trace probe failed.' }
+        if (!(Test-Path -LiteralPath $traceFile)) { throw 'Candidate did not emit the opted-in startup trace.' }
+    } finally { $env:SKETIO_TRACE_STARTUP = $previous }
+}
+if ($FailOnRegression -and @($verdict | Where-Object regressed).Count) {
+    throw 'Native full-ready startup regression exceeds both 15% and 15 ms; artifacts retain all measurements.'
+}

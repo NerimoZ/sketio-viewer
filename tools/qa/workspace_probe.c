@@ -10,7 +10,7 @@
 #include <string.h>
 #include <wchar.h>
 
-enum { CMD_NEW_TAB = 126, CMD_SAVE = 133 };
+enum { CMD_FIND = 102, ID_QUERY = 106, ID_FIND_PANEL = 112, CMD_NEW_TAB = 126, CMD_SAVE = 133 };
 struct app {
     PROCESS_INFORMATION process;
     HWND window;
@@ -80,6 +80,25 @@ static BOOL has_text(struct app *app, const wchar_t *expected) {
     EnumChildWindows(app->window, find_editor, (LPARAM)app);
     return app->editor && message(app->editor, WM_GETTEXT, 1024, (LPARAM)content)
         && !wcscmp(content, expected);
+}
+
+static HWND query_box(struct app *app) {
+    HWND panel = GetDlgItem(app->window, ID_FIND_PANEL);
+    return panel ? GetDlgItem(panel, ID_QUERY) : NULL;
+}
+
+static BOOL find_selection(struct app *app, const wchar_t *query, DWORD start, DWORD end) {
+    HWND box = query_box(app);
+    if (!box || !message(box, WM_SETTEXT, 0, (LPARAM)query))
+        return FALSE;
+    const ULONGLONG deadline = GetTickCount64() + 3000;
+    while (GetTickCount64() < deadline) {
+        DWORD a = (DWORD)-1, b = (DWORD)-1;
+        if (message(app->editor, EM_GETSEL, (WPARAM)&a, (LPARAM)&b) && a == start && b == end)
+            return TRUE;
+        Sleep(25);
+    }
+    return FALSE;
 }
 
 static BOOL replace(struct app *app, int start, int end, const wchar_t *text) {
@@ -176,7 +195,13 @@ int wmain(int argc, wchar_t **argv) {
 
     REQUIRE(write_ascii(extensionless, "one line"), "create extensionless file");
     REQUIRE(start(&app, argv[1], extensionless) && has_text(&app, L"one line"), "open extensionless file");
-    REQUIRE(replace(&app, 0, 3, L"new") && message(app.window, WM_COMMAND, CMD_SAVE, 0), "save extensionless file");
+    REQUIRE(message(app.window, WM_COMMAND, CMD_FIND, 0) &&
+            find_selection(&app, L"one", 0, 3) && find_selection(&app, L"line", 4, 8),
+            "find selects different ranges in unchanged text");
+    REQUIRE(replace(&app, 0, 3, L"new") &&
+            find_selection(&app, L"new", 0, 3),
+            "find discards the old text snapshot after editing");
+    REQUIRE(message(app.window, WM_COMMAND, CMD_SAVE, 0), "save extensionless file");
     REQUIRE(disk_equals(extensionless, "new line") &&
             GetFileAttributesW(suffixed) == INVALID_FILE_ATTRIBUTES, "save keeps the exact filename");
     REQUIRE(stop(&app, FALSE), "close clean named document");

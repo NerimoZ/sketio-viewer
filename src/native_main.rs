@@ -409,6 +409,9 @@ struct App {
     find_wrap: bool,
     find_hover: Option<FindButton>,
     matches: find_text::Matches,
+    // Keep at most one bounded Win32 projection while actively searching.
+    // Replace and all edit / document / presentation changes invalidate it.
+    find_snapshot: Option<Vec<u16>>,
     find_count: String,
     separate_window: bool,
     printing: printing::PageSetup,
@@ -642,6 +645,7 @@ fn run() -> io::Result<()> {
         find_wrap: true,
         find_hover: None,
         matches: find_text::Matches::default(),
+        find_snapshot: None,
         find_count: String::new(),
         separate_window,
         printing: printing::PageSetup::default(),
@@ -689,7 +693,7 @@ fn run() -> io::Result<()> {
             rich_edit::set_wrap(app.controls.document, false);
         }
         StartupTrace::mark(&mut trace, "before-native-refresh");
-        app.refresh_at(false, Some(position), false, prepared_live)
+        app.refresh_at(false, Some(position), false, prepared_live, &mut trace)
             .map_err(io::Error::other)?;
         StartupTrace::mark(&mut trace, "document-installed");
     }
@@ -1241,7 +1245,7 @@ impl App {
         self.document = Arc::clone(&tab.document);
         self.trail = mem::take(&mut tab.trail);
         let position = tab.position;
-        if let Err(error) = self.refresh_at(false, Some(position), true, None) {
+        if let Err(error) = self.refresh_at(false, Some(position), true, None, &mut None) {
             alert(self.window, &error);
             unsafe { SetFocus(self.controls.document) };
         }
@@ -1807,6 +1811,7 @@ impl App {
         } else {
             self.find_hover = None;
             self.matches = find_text::Matches::default();
+            self.find_snapshot = None;
             unsafe { SetFocus(self.controls.document) };
         }
     }
@@ -2153,7 +2158,7 @@ impl App {
     }
 
     fn refresh(&mut self, preserve: bool) -> Result<(), String> {
-        self.refresh_at(preserve, None, false, None)
+        self.refresh_at(preserve, None, false, None, &mut None)
     }
 
     fn refresh_at(
@@ -2162,7 +2167,9 @@ impl App {
         position: Option<POINT>,
         focus: bool,
         prepared_live: Option<Vec<live_markdown::Line>>,
+        trace: &mut Option<StartupTrace>,
     ) -> Result<(), String> {
+        self.find_snapshot = None;
         self.zoom = self.requested_zoom();
         self.zoom_motion = None;
         self.scroll_motion = None;
@@ -2186,6 +2193,7 @@ impl App {
             .as_deref()
             .map(String::as_str);
         rich_edit::read_only(reader, !self.wants_editor());
+        StartupTrace::mark(trace, "before-rich-edit-import");
         if self.wants_editor() {
             let source = draft.unwrap_or(&self.document.source);
             self.char_count =
@@ -2261,6 +2269,7 @@ impl App {
                 rich_edit::select(reader, selection, false);
             }
         }
+        StartupTrace::mark(trace, "after-rich-edit-import");
         if focus {
             unsafe { SetFocus(reader) };
         }
@@ -2281,6 +2290,7 @@ impl App {
         self.status_selection = None;
         self.sync_cursor();
         self.sync_scroll();
+        StartupTrace::mark(trace, "editor-scroll-ready");
         self.redraw();
         Ok(())
     }
@@ -2403,6 +2413,7 @@ impl App {
             }
         }
         self.tabs[self.active_tab].reading = mode == MarkdownMode::Reading;
+        self.find_snapshot = None;
         if mode != MarkdownMode::Reading {
             self.markdown_mode = mode;
             self.markdown_pref_dirty = true;
@@ -2431,11 +2442,15 @@ impl App {
         unsafe { SetFocus(self.controls.document) };
         self.sync_cursor();
         self.sync_scroll();
+        if self.find_open {
+            self.rebuild_search();
+        }
         self.redraw_status();
     }
 
     fn queue_edit(&mut self) {
         self.scroll_motion = None;
+        self.find_snapshot = None;
         self.edit_pending = true;
         if self.draft_deadline.is_none() {
             self.draft_deadline =
@@ -3424,13 +3439,20 @@ impl App {
     fn rebuild_search(&mut self) {
         let query = control_text(self.controls.query);
         self.matches = if query.is_empty() {
+            self.find_snapshot = None;
             find_text::Matches::default()
+        } else if let Some(text) = &self.find_snapshot {
+            find_text::Matches::new(text, &query, self.find_case)
         } else {
-            find_text::Matches::new(
-                &rich_edit::search_units(self.controls.document),
-                &query,
-                self.find_case,
-            )
+            // Win32 snapshots can be large. Keep at most 32 MiB and only for
+            // an open Find panel; hidden F3 and large files remain uncached.
+            const MAX_CACHED_UNITS: usize = 16 * 1024 * 1024;
+            let text = rich_edit::search_units(self.controls.document);
+            let matches = find_text::Matches::new(&text, &query, self.find_case);
+            if self.find_open && text.len() <= MAX_CACHED_UNITS {
+                self.find_snapshot = Some(text);
+            }
+            matches
         };
         self.update_find_count(query.is_empty());
     }
@@ -3505,11 +3527,15 @@ impl App {
         let reader = self.controls.document;
         let replacement = control_text(self.controls.replacement);
         if all {
-            let Some(output) = self.matches.replace_all(
-                &rich_edit::search_units(reader),
-                &replacement,
-                self.editor_limit() as usize,
-            ) else {
+            let text = self
+                .find_snapshot
+                .as_deref()
+                .map(Cow::Borrowed)
+                .unwrap_or_else(|| Cow::Owned(rich_edit::search_units(reader)));
+            let Some(output) =
+                self.matches
+                    .replace_all(&text, &replacement, self.editor_limit() as usize)
+            else {
                 alert(
                     self.window,
                     "The replacement would exceed the document size limit.",
