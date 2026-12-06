@@ -1676,6 +1676,181 @@ mod tests {
             && remaining.is_empty()
     }
 
+    /// Optional, bounded native Windows experiment; no external files or APIs.
+    #[test]
+    #[ignore = "experimental UTF-8 RTF encodings; not a production route"]
+    fn compare_native_utf8_rtf() {
+        let _ui = native_ui();
+        let palette = Palette::new(true);
+        let half_line = "Привет κόσμε 世界 🦀👨‍👩‍👧‍👦 café e\u{301} Ελληνικά \u{200f}  € £ ";
+        let literal =
+            format!("{{\\rtf1 }}\r\n{half_line} {{\\b not formatting}}\t #99\rLine\r\r\n");
+        let routes = [
+            ("plain-rtf-reference", false, false, false),
+            ("urtf8-Rtf", true, false, false),
+            ("urtf8-CpUtf8", true, true, false),
+            ("ansicpg65001-CpUtf8", false, true, true),
+            ("ansicpg65001-Rtf", false, false, true),
+        ];
+        for (size, words) in [(4096, literal.as_str()), (4 << 20, literal.as_str())] {
+            let text = format!("{}\nEOF", words.repeat((size - 4) / words.len()));
+            let expected = crate::file_edit::normalized(&text);
+            assert!(can_stream_plain(&text));
+            let native_length = expected.encode_utf16().count();
+            for run in 0..3 {
+                for step in 0..routes.len() {
+                    let path = (run + step) % routes.len();
+                    let (name, urtf, use_utf8_cp, font_cp) = routes[path];
+                    let control = unsafe {
+                        CreateWindowExW(
+                            0,
+                            wide(CLASS).as_ptr(),
+                            ptr::null(),
+                            WS_POPUP | STYLE,
+                            0,
+                            0,
+                            640,
+                            380,
+                            ptr::null_mut(),
+                            ptr::null_mut(),
+                            ptr::null_mut(),
+                            ptr::null(),
+                        )
+                    };
+                    assert!(!control.is_null());
+                    read_only(control, false);
+                    set_palette(control, palette);
+                    unsafe {
+                        SendMessageW(
+                            control,
+                            WM_USER + 53,
+                            0,
+                            crate::document::DOCUMENT_LIMIT as LPARAM,
+                        )
+                    };
+                    let start = std::time::Instant::now();
+                    let (loaded, bytes) = if path == 0 {
+                        (stream_plain_rtf(control, &text, palette), 0)
+                    } else {
+                        let rtf = prototype_urtf(&text, palette, urtf, font_cp).unwrap();
+                        let cp = if use_utf8_cp { (65001 << 16) | 0x20 } else { 0 };
+                        (stream_in(control, &rtf, SF_RTF | cp).is_ok(), rtf.len())
+                    };
+                    let ms = start.elapsed().as_secs_f64() * 1000.0;
+                    let tail = CharRange {
+                        start: native_length as i32 - 1,
+                        end: native_length as i32,
+                    };
+                    select(control, tail, true);
+                    let includes_tail = selection(control) == tail && get_text(control, 2) == "F";
+                    let loaded_text = source(control);
+                    let exact = loaded
+                        && includes_tail
+                        && native_length == text_length(control)
+                        && loaded_text == expected;
+                    let mut appearance: CharFormat = unsafe { mem::zeroed() };
+                    appearance.size = size_of::<CharFormat>() as u32;
+                    select(control, CharRange { start: 0, end: 1 }, false);
+                    unsafe {
+                        SendMessageW(
+                            control,
+                            WM_USER + 58,
+                            SCF_SELECTION,
+                            ptr::from_mut(&mut appearance) as LPARAM,
+                        )
+                    };
+                    let palette_ok = appearance.text_color == palette.ink;
+                    println!(
+                        "{name} {} input / {bytes} RTF bytes, run {run}, {ms:.1}ms, native-accepted={loaded}, exact={exact}, palette={palette_ok}",
+                        text.len(),
+                    );
+                    if !exact {
+                        let at = loaded_text
+                            .chars()
+                            .zip(expected.chars())
+                            .position(|(a, b)| a != b)
+                            .unwrap_or(0);
+                        println!(
+                            "  first mismatch at {at}: got {:?}, want {:?}",
+                            loaded_text.chars().skip(at).take(16).collect::<String>(),
+                            expected.chars().skip(at).take(16).collect::<String>()
+                        );
+                    }
+                    unsafe { DestroyWindow(control) };
+                    if path == 0 {
+                        assert!(exact && palette_ok);
+                    }
+                }
+            }
+        }
+        // The prototype never calls these experimental RTF parsers for input
+        // requiring RichEdit's reversible projection or BOM handling.
+        for unusual in [
+            "\u{feff} literal",
+            "\u{2029}",
+            "\u{2028}",
+            "\u{fdef}",
+            "\u{8}",
+            "\u{fff9}",
+        ] {
+            assert!(prototype_urtf(unusual, palette, true, false).is_none());
+        }
+    }
+
+    fn prototype_urtf(source: &str, palette: Palette, urtf: bool, font_cp: bool) -> Option<String> {
+        if !can_stream_plain(source) {
+            return None;
+        }
+        let mut baseline_header = live_rtf::PlainText::new("", palette, true);
+        let mut header_bytes = [MaybeUninit::uninit(); 1024];
+        let mut header = String::new();
+        while !baseline_header.finished() {
+            let count = baseline_header.read(&mut header_bytes);
+            let bytes = unsafe { slice::from_raw_parts(header_bytes.as_ptr().cast::<u8>(), count) };
+            header.push_str(std::str::from_utf8(bytes).unwrap());
+        }
+        let header = header.strip_suffix("\\par}").unwrap();
+        let mut document = if urtf {
+            // Document-wide UTF-8 encoding, per ITextDocument::Open format docs.
+            header.replacen("\\rtf1\\ansi\\ansicpg1252", "\\urtf8", 1)
+        } else {
+            header
+                .replacen("\\ansicpg1252", "\\ansicpg65001", 1)
+                .replacen(
+                    "\\f0\\fnil ",
+                    if font_cp {
+                        "\\f0\\fnil\\cpg65001 "
+                    } else {
+                        "\\f0\\fnil "
+                    },
+                    1,
+                )
+        };
+        document.reserve(source.len());
+        let mut tail = source;
+        while let Some(at) = tail
+            .bytes()
+            .position(|b| matches!(b, b'\\' | b'{' | b'}' | b'\r' | b'\n' | b'\t'))
+        {
+            let bytes = tail.as_bytes();
+            document.push_str(&tail[..at]);
+            let (literal, advance) = match bytes[at] {
+                b'\\' => ("\\\\", 1),
+                b'{' => ("\\{", 1),
+                b'}' => ("\\}", 1),
+                b'\t' => ("\\tab ", 1),
+                b'\r' if bytes.get(at + 1) == Some(&b'\n') => ("\\par\n", 2),
+                b'\r' | b'\n' => ("\\par\n", 1),
+                _ => unreachable!(),
+            };
+            document.push_str(literal);
+            tail = &tail[at + advance..];
+        }
+        document.push_str(tail);
+        document.push_str("\\par}");
+        Some(document)
+    }
+
     fn rich_edit_test_undo(control: HWND) -> isize {
         unsafe { SendMessageW(control, 0x00c7, 0, 0) } // EM_UNDO
     }
