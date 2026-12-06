@@ -65,7 +65,7 @@ Run the Windows x64 installer for the current user or open the standalone EXE. C
 
 ## Use
 
-Launch the viewer or pass a Markdown or TXT file on the command line.
+Launch the viewer or pass a Markdown or plain-text file on the command line.
 
 ```powershell
 & .\target\release\SketioViewer.exe .\README.md
@@ -89,9 +89,9 @@ Launch the viewer or pass a Markdown or TXT file on the command line.
 | Alt+Left | Return to the previous document |
 | Ctrl+Shift+L | Switch light and dark |
 
-TXT files up to 64 MiB and Markdown files up to 16 MiB are supported. Files must use UTF-8 (with or without a BOM) or BOM-marked UTF-16.
+Plain-text documents can be `.txt`, `.log`, `.ini`, `.cfg`, `.json`, or have no extension. The plain-text limit is 64 MiB; `.md` and `.markdown` remain limited to 16 MiB. Documents must use UTF-8 (with or without a BOM) or BOM-marked UTF-16. Save preserves the current encoding and filename. **File → Save as with encoding…** lets you select the encoding explicitly.
 
-The viewer restores your tabs at launch and reads background documents when you first select them.
+The viewer restores your tabs at launch and reads background documents when you first select them. Closing the window keeps unsaved changes as local drafts without modifying the original files. Draft checkpoints also run in the background, so a crash can restore the most recent checkpoint; the very latest keystrokes may not have reached disk yet. Closing an individual edited tab still offers Save, Don't Save, and Cancel.
 
 Drop a Markdown or TXT file into the window to open it. TXT files always display as plain text. In Markdown files, the line with the caret shows the original markup while headings, wrapping tables, nested lists, task checkboxes, quotes, and inline styles stay formatted on surrounding lines. Use the **Markdown on/off** button in the status bar or **View → Markdown formatting** to switch between live formatting and plain source.
 

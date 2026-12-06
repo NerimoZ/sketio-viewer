@@ -2,6 +2,7 @@
 
 mod chrome;
 mod document;
+mod draft_store;
 mod editor_text;
 mod file_edit;
 mod find_text;
@@ -23,7 +24,8 @@ use std::{
     os::windows::ffi::OsStringExt,
     path::{Path, PathBuf},
     ptr,
-    rc::Rc,
+    sync::{Arc, Mutex, Weak},
+    thread::JoinHandle,
     time::{Duration, Instant},
 };
 
@@ -100,10 +102,14 @@ const SEARCH_WRAP: usize = 151;
 const SEARCH_OPTIONS: usize = 152;
 const FIND_REPLACE: usize = 153;
 const SHOW_SEARCH_OPTIONS: u32 = WM_APP + 4;
+const SHOW_SAVE_ENCODINGS: u32 = WM_APP + 5;
 const READER: usize = 111;
 const RESIZE_TIMER: usize = 1;
 const SCROLL_TIMER: usize = 2;
 const EDIT_TIMER: usize = 3;
+const DRAFT_TIMER: usize = 19;
+const DRAFT_DELAY: u32 = 800;
+const DRAFT_MAX_DELAY: u32 = 5_000;
 const MARKDOWN_APPLY_TIMER: usize = 4;
 const MARKDOWN_PREF_TIMER: usize = 5;
 const STARTUP_SESSION_TIMER: usize = 6;
@@ -143,6 +149,22 @@ const CLEAR_FORMATTING: usize = 155;
 const GO_TO_LINE: usize = 156;
 const INSERT_TIMESTAMP: usize = 157;
 const CHOOSE_FONT: usize = 158;
+const SAVE_WITH_ENCODING: usize = 159;
+const SAVE_AS_UTF8: usize = 160;
+const SAVE_AS_UTF8_BOM: usize = 161;
+const SAVE_AS_UTF16_LE: usize = 162;
+const SAVE_AS_UTF16_BE: usize = 163;
+
+fn save_encoding(command: usize) -> Option<file_edit::SaveEncoding> {
+    use file_edit::SaveEncoding::{Utf8, Utf8Bom, Utf16Be, Utf16Le};
+    match command {
+        SAVE_AS_UTF8 => Some(Utf8),
+        SAVE_AS_UTF8_BOM => Some(Utf8Bom),
+        SAVE_AS_UTF16_LE => Some(Utf16Le),
+        SAVE_AS_UTF16_BE => Some(Utf16Be),
+        _ => None,
+    }
+}
 const MENU_BAR: i32 = 32;
 const STATUS_BAR: i32 = 28;
 
@@ -233,10 +255,15 @@ struct EditorAppearance {
 struct Tab {
     session_id: String,
     width: i32,
-    document: Rc<Document>,
+    document: Arc<Document>,
     position: POINT,
     trail: Vec<PathBuf>,
-    draft: Option<String>,
+    draft: Option<Arc<String>>,
+    last_checkpoint: Weak<String>,
+    last_attempt: Weak<String>,
+    recovery: Option<draft_store::Draft>,
+    recovery_fork: bool,
+    recovery_stale: bool,
     deferred: bool,
     caret: CharRange,
     reading: bool,
@@ -244,7 +271,7 @@ struct Tab {
 }
 
 impl Tab {
-    fn new(document: Rc<Document>) -> Self {
+    fn new(document: Arc<Document>) -> Self {
         Self {
             session_id: session::new_tab_id(),
             width: tab_width(&document.title),
@@ -252,27 +279,52 @@ impl Tab {
             position: POINT { x: 0, y: 0 },
             trail: Vec::new(),
             draft: None,
+            last_checkpoint: Weak::new(),
+            last_attempt: Weak::new(),
+            recovery: None,
+            recovery_fork: false,
+            recovery_stale: false,
             deferred: false,
             caret: CharRange::default(),
             reading: false,
             editor: None,
         }
     }
-    fn restore(path: PathBuf) -> Result<Self, String> {
-        let path = Document::absolute_path(&path)?;
-        let mut tab = Self::new(Rc::new(Document::from_source(String::new(), Some(path))));
-        tab.deferred = true;
-        Ok(tab)
+    fn dirty(&self) -> bool {
+        self.draft.is_some() || (self.deferred && self.recovery.is_some())
     }
 
     fn load(&mut self) -> Result<(), String> {
         if self.deferred {
-            let path = self.document.path.as_deref().unwrap();
-            self.document = Rc::new(Document::open(path)?);
+            let (document, draft) = load_tab_content(&self.document, self.recovery.as_ref())?;
+            self.document = Arc::new(document);
+            self.draft = draft.map(Arc::new);
+            if let Some(text) = &self.draft {
+                self.last_checkpoint = Arc::downgrade(text);
+            }
             self.deferred = false;
         }
         Ok(())
     }
+}
+
+fn load_tab_content(
+    placeholder: &Document,
+    recovery: Option<&draft_store::Draft>,
+) -> Result<(Document, Option<String>), String> {
+    if let Some(recovery) = recovery {
+        return recovery
+            .restore()
+            .map(|(document, draft)| (document, Some(draft)))
+            .map_err(|error| {
+                format!("Could not restore the unsaved changes for {}. The recovery copy was kept.\n\n{error}", placeholder.title)
+            });
+    }
+    let path = placeholder
+        .path
+        .as_deref()
+        .ok_or("The document has no path.")?;
+    Document::open(path).map(|document| (document, None))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -282,10 +334,39 @@ enum MarkdownMode {
     Reading,
 }
 
+struct CheckpointJob {
+    directory: PathBuf,
+    id: String,
+    baseline: Arc<Document>,
+    text: Arc<String>,
+    recovery: Option<draft_store::Draft>,
+}
+
+impl CheckpointJob {
+    fn write(&mut self) -> io::Result<()> {
+        if self.recovery.is_none() {
+            self.recovery = Some(draft_store::Draft::create(&self.directory)?);
+        }
+        self.recovery
+            .as_mut()
+            .unwrap()
+            .checkpoint(&self.id, &self.baseline, &self.text)
+    }
+}
+
+struct PendingCheckpoint {
+    tab_id: String,
+    worker: JoinHandle<(CheckpointJob, io::Result<()>)>,
+}
+
+fn same_snapshot(snapshot: &Weak<String>, text: &Arc<String>) -> bool {
+    snapshot.ptr_eq(&Arc::downgrade(text))
+}
+
 struct App {
     window: HWND,
     controls: Controls,
-    document: Rc<Document>,
+    document: Arc<Document>,
     tabs: Vec<Tab>,
     active_tab: usize,
     tab_scroll: i32,
@@ -304,6 +385,8 @@ struct App {
     live_lines: Vec<live_markdown::Line>,
     active_line: Option<usize>,
     edit_pending: bool,
+    checkpoint: Option<PendingCheckpoint>,
+    draft_deadline: Option<Instant>,
     markdown_hover: bool,
     char_count: usize,
     cursor: rich_edit::Cursor,
@@ -360,17 +443,62 @@ fn main() {
     }
 }
 
+// Diagnostic phase timings are opt-in. Write only after the actual window
+// and its document have been installed, so tracing never delays import itself.
+struct StartupTrace {
+    path: PathBuf,
+    began: std::time::Instant,
+    points: Vec<(&'static str, std::time::Duration)>,
+}
+
+impl StartupTrace {
+    fn enabled() -> Option<Self> {
+        let path = PathBuf::from(env::var_os("SKETIO_TRACE_STARTUP")?);
+        path.is_absolute().then(|| Self {
+            path,
+            began: std::time::Instant::now(),
+            points: Vec::with_capacity(8),
+        })
+    }
+
+    fn mark(trace: &mut Option<Self>, label: &'static str) {
+        if let Some(trace) = trace {
+            trace.points.push((label, trace.began.elapsed()));
+        }
+    }
+
+    fn write(self) {
+        use io::Write as _;
+        if let Ok(mut log) = fs::File::create(self.path) {
+            for (name, time) in self.points {
+                let _ = writeln!(log, "{name}\t{:.3}", time.as_secs_f64() * 1_000.0);
+            }
+        }
+    }
+}
+
 fn run() -> io::Result<()> {
-    // Reading and validating the first command-line document is independent of
-    // loading RichEdit, registering the window classes and creating the controls.
-    // Keep all HWNDs on this thread and join before the document is displayed.
-    let (separate_window, startup_files) = startup_files(env::args_os().skip(1));
-    unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
-    unsafe { SetCurrentProcessExplicitAppUserModelID(wide(APP_USER_MODEL_ID).as_ptr()) };
-    rich_edit::load_control()?;
+    let mut trace = StartupTrace::enabled();
     let settings = env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .map(|local| local.join(SETTINGS_DIRECTORY));
+    let (separate_window, paths) = startup_paths(env::args_os().skip(1));
+    // Disk I/O and metadata preparation overlap Win32 initialization. HWNDs
+    // and GDI resources stay on the UI thread, and the complete active file is
+    // loaded before the first window is shown.
+    let startup_worker = if !separate_window || !paths.is_empty() {
+        let directory = settings.clone();
+        let paths = paths.clone();
+        std::thread::Builder::new()
+            .name("open-workspace".into())
+            .spawn(move || prepare_workspace(directory.as_deref(), separate_window, &paths))
+            .ok()
+    } else {
+        None
+    };
+    unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    unsafe { SetCurrentProcessExplicitAppUserModelID(wide(APP_USER_MODEL_ID).as_ptr()) };
+    rich_edit::load_control()?;
     text_tools::load_font(settings.as_deref());
     let theme = match settings
         .as_deref()
@@ -383,11 +511,6 @@ fn run() -> io::Result<()> {
     };
     let show_status = read_view_option(settings.as_deref(), "status-bar.txt");
     let word_wrap = read_view_option(settings.as_deref(), "word-wrap.txt");
-    let markdown_mode = if read_view_option(settings.as_deref(), "markdown.txt") {
-        MarkdownMode::Live
-    } else {
-        MarkdownMode::Source
-    };
     let window_settings = read_window_settings(settings.as_deref());
     let dpi = unsafe { GetDpiForSystem() }.max(96) as i32;
     let (initial_width, initial_height) = initial_size(window_settings, dpi);
@@ -452,14 +575,26 @@ fn run() -> io::Result<()> {
     set_window_icons(window);
     floating::disable_shadow(window);
     let controls = Controls::create(window)?;
-    let Startup {
-        tabs,
-        active,
-        zoom,
-        error: startup_error,
-        session_base,
-    } = startup_tabs(settings.as_deref(), separate_window, startup_files);
-    let document = Rc::clone(&tabs[active].document);
+    StartupTrace::mark(&mut trace, "win32-controls-created");
+    let (
+        Startup {
+            tabs,
+            active,
+            zoom,
+            error: startup_error,
+            session_base,
+        },
+        markdown_mode,
+        prepared_live,
+    ) = match startup_worker {
+        Some(worker) => worker
+            .join()
+            .map_err(|_| io::Error::other("The workspace loader stopped unexpectedly."))?,
+        None => prepare_workspace(settings.as_deref(), separate_window, &paths),
+    };
+    StartupTrace::mark(&mut trace, "workspace-and-live-parse-ready");
+    let tabs: Vec<_> = tabs.into_iter().map(StartupTab::into_tab).collect();
+    let document = Arc::clone(&tabs[active].document);
     let position = tabs[active].position;
     let app = Box::new(RefCell::new(App {
         window,
@@ -482,6 +617,8 @@ fn run() -> io::Result<()> {
         live_lines: Vec::new(),
         active_line: None,
         edit_pending: false,
+        checkpoint: None,
+        draft_deadline: None,
         markdown_hover: false,
         char_count: document.char_count,
         cursor: rich_edit::Cursor::default(),
@@ -551,14 +688,10 @@ fn run() -> io::Result<()> {
         if !app.word_wrap {
             rich_edit::set_wrap(app.controls.document, false);
         }
-        app.refresh(false).map_err(io::Error::other)?;
-        // refresh already synchronizes the scroll bar; the normal initial
-        // position is the origin. Only restore and resync if it actually moved.
-        let current = rich_edit::position(app.controls.document);
-        if position.x != current.x || position.y != current.y {
-            rich_edit::set_position(app.controls.document, position);
-            app.sync_scroll();
-        }
+        StartupTrace::mark(&mut trace, "before-native-refresh");
+        app.refresh_at(false, Some(position), false, prepared_live)
+            .map_err(io::Error::other)?;
+        StartupTrace::mark(&mut trace, "document-installed");
     }
     unsafe {
         ShowWindow(
@@ -572,6 +705,10 @@ fn run() -> io::Result<()> {
         UpdateWindow(window);
         let reader = app.borrow().controls.document;
         SetFocus(reader);
+    }
+    StartupTrace::mark(&mut trace, "window-shown-and-focused");
+    if let Some(trace) = trace {
+        trace.write();
     }
     // Let the editor paint before writing the initial session to disk.
     if !separate_window && unsafe { SetTimer(window, STARTUP_SESSION_TIMER, 10, None) } == 0 {
@@ -737,6 +874,175 @@ fn scale_position(value: i32, from: i32, to: i32) -> i32 {
 }
 
 impl App {
+    fn settle_checkpoint(&mut self, wait: bool) -> bool {
+        if !wait
+            && self
+                .checkpoint
+                .as_ref()
+                .is_some_and(|job| !job.worker.is_finished())
+        {
+            return false;
+        }
+        if let Some(job) = self.checkpoint.take()
+            && let Ok((job, result)) = job.worker.join()
+            && let Some(tab) = self.tabs.iter_mut().find(|tab| tab.session_id == job.id)
+        {
+            tab.recovery = job.recovery;
+            if result.is_ok() {
+                tab.last_checkpoint = Arc::downgrade(&job.text);
+            }
+        }
+        true
+    }
+
+    fn set_draft_timer(&self, delay: u32) {
+        unsafe { SetTimer(self.window, DRAFT_TIMER, delay, None) };
+    }
+
+    fn defer_draft_checkpoint(&self) {
+        let delay = self.draft_deadline.map_or(DRAFT_DELAY, |deadline| {
+            (deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis() as u32)
+                .clamp(1, DRAFT_DELAY)
+        });
+        self.set_draft_timer(delay);
+    }
+
+    fn checkpoint_drafts(&mut self) {
+        unsafe { KillTimer(self.window, DRAFT_TIMER) };
+        if !self.settle_checkpoint(false) {
+            self.set_draft_timer(150);
+            return;
+        }
+        let Some(directory) = self.settings.as_ref() else {
+            return;
+        };
+        // One writer per process; even a 64 MiB job only keeps shared references
+        // to the current snapshot and original baseline while it is in flight.
+        for tab in &mut self.tabs {
+            if tab.deferred || tab.recovery_stale {
+                continue;
+            }
+            let Some(text) = &tab.draft else {
+                if let Some(recovery) = tab.recovery.as_mut()
+                    && recovery.discard().is_ok()
+                {
+                    tab.recovery = None;
+                    tab.last_checkpoint = Weak::new();
+                    tab.last_attempt = Weak::new();
+                }
+                continue;
+            };
+            if same_snapshot(&tab.last_checkpoint, text) || same_snapshot(&tab.last_attempt, text) {
+                continue;
+            }
+            tab.last_attempt = Arc::downgrade(text);
+            let work = Arc::new(Mutex::new(Some(CheckpointJob {
+                directory: directory.clone(),
+                id: tab.session_id.clone(),
+                baseline: Arc::clone(&tab.document),
+                text: Arc::clone(text),
+                recovery: tab.recovery.take(),
+            })));
+            let thread_work = Arc::clone(&work);
+            let spawned = std::thread::Builder::new()
+                .name("draft-checkpoint".into())
+                .spawn(move || {
+                    let mut work = thread_work.lock().unwrap().take().unwrap();
+                    // Preserve the lease and older checkpoint even if a writer
+                    // panics; a normal window close can still attempt the latest.
+                    let result =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work.write()))
+                            .unwrap_or_else(|_| {
+                                Err(io::Error::other("The draft writer stopped unexpectedly."))
+                            });
+                    (work, result)
+                });
+            match spawned {
+                Ok(worker) => {
+                    self.checkpoint = Some(PendingCheckpoint {
+                        tab_id: tab.session_id.clone(),
+                        worker,
+                    });
+                    self.set_draft_timer(150);
+                    return;
+                }
+                Err(_) => {
+                    // Spawn failed before the thread could take ownership.
+                    tab.recovery = work.lock().unwrap().take().unwrap().recovery;
+                }
+            }
+        }
+    }
+
+    fn clear_recovery(&mut self, index: usize) -> bool {
+        if self
+            .checkpoint
+            .as_ref()
+            .is_some_and(|job| job.tab_id == self.tabs[index].session_id)
+        {
+            self.settle_checkpoint(true);
+        }
+        let tab = &mut self.tabs[index];
+        if let Some(recovery) = tab.recovery.as_mut()
+            && let Err(error) = recovery.discard()
+        {
+            alert(
+                self.window,
+                &format!(
+                    "Could not remove the recovery copy of {}.\n\n{error}",
+                    tab.document.title
+                ),
+            );
+            return false;
+        }
+        tab.recovery = None;
+        tab.recovery_stale = false;
+        tab.last_checkpoint = Weak::new();
+        tab.last_attempt = Weak::new();
+        true
+    }
+
+    fn keep_drafts_on_exit(&mut self) -> io::Result<()> {
+        self.flush_edit();
+        self.settle_checkpoint(true);
+        for tab in &mut self.tabs {
+            if tab.deferred {
+                continue;
+            }
+            if tab.recovery_stale {
+                if let Some(recovery) = tab.recovery.as_mut() {
+                    recovery.discard()?;
+                    tab.recovery = None;
+                }
+                tab.recovery_stale = false;
+                tab.last_checkpoint = Weak::new();
+                tab.last_attempt = Weak::new();
+            }
+            if let Some(text) = &tab.draft {
+                if tab.recovery.is_some() && same_snapshot(&tab.last_checkpoint, text) {
+                    continue;
+                }
+                let directory = self.settings.as_deref().ok_or_else(|| {
+                    io::Error::other("The local application data folder is unavailable.")
+                })?;
+                if tab.recovery.is_none() {
+                    tab.recovery = Some(draft_store::Draft::create(directory)?);
+                }
+                tab.recovery
+                    .as_mut()
+                    .unwrap()
+                    .checkpoint(&tab.session_id, &tab.document, text)?;
+                tab.last_checkpoint = Arc::downgrade(text);
+            } else if let Some(recovery) = tab.recovery.as_mut() {
+                recovery.discard()?;
+                tab.recovery = None;
+            }
+        }
+        Ok(())
+    }
+
     fn save_session(&mut self) {
         if self.separate_window {
             return;
@@ -932,19 +1238,13 @@ impl App {
     fn show_tab(&mut self, index: usize) {
         self.active_tab = index;
         let tab = &mut self.tabs[index];
-        self.document = Rc::clone(&tab.document);
+        self.document = Arc::clone(&tab.document);
         self.trail = mem::take(&mut tab.trail);
         let position = tab.position;
-        if let Err(error) = self.refresh(false) {
+        if let Err(error) = self.refresh_at(false, Some(position), true, None) {
             alert(self.window, &error);
+            unsafe { SetFocus(self.controls.document) };
         }
-        if self.editable() {
-            rich_edit::select(self.controls.document, self.tabs[index].caret, false);
-            self.update_active_line();
-        }
-        unsafe { SetFocus(self.controls.document) };
-        rich_edit::set_position(self.controls.document, position);
-        self.sync_scroll();
         self.reveal_active_tab();
         self.save_session();
     }
@@ -974,7 +1274,7 @@ impl App {
 
     fn close_tab(&mut self, index: usize) {
         self.apply_pending_markdown();
-        if index >= self.tabs.len() || !self.confirm_tab(index) {
+        if index >= self.tabs.len() || !self.confirm_tab(index) || !self.clear_recovery(index) {
             return;
         }
         self.tabs.remove(index);
@@ -1013,7 +1313,7 @@ impl App {
                 return;
             }
         };
-        let tab = Tab::new(Rc::new(document));
+        let tab = Tab::new(Arc::new(document));
         if !self.document.can_edit()
             || (self.document.untitled.is_some()
                 && self.tabs[self.active_tab].draft.is_none()
@@ -1035,7 +1335,7 @@ impl App {
             return;
         }
         self.tabs
-            .push(Tab::new(Rc::new(Document::untitled(markdown))));
+            .push(Tab::new(Arc::new(Document::untitled(markdown))));
         self.show_tab(self.tabs.len() - 1);
     }
 
@@ -1051,6 +1351,12 @@ impl App {
         }
         self.switch_tab(index);
         if self.active_tab != index {
+            return;
+        }
+        if !(0..self.tabs.len())
+            .filter(|&other| other != index)
+            .all(|other| self.clear_recovery(other))
+        {
             return;
         }
         let keep = self.tabs.swap_remove(index);
@@ -1073,6 +1379,9 @@ impl App {
             self.switch_tab(index);
         }
         if self.active_tab > index {
+            return;
+        }
+        if !(index + 1..self.tabs.len()).all(|other| self.clear_recovery(other)) {
             return;
         }
         self.tabs.truncate(index + 1);
@@ -1844,6 +2153,16 @@ impl App {
     }
 
     fn refresh(&mut self, preserve: bool) -> Result<(), String> {
+        self.refresh_at(preserve, None, false, None)
+    }
+
+    fn refresh_at(
+        &mut self,
+        preserve: bool,
+        position: Option<POINT>,
+        focus: bool,
+        prepared_live: Option<Vec<live_markdown::Line>>,
+    ) -> Result<(), String> {
         self.zoom = self.requested_zoom();
         self.zoom_motion = None;
         self.scroll_motion = None;
@@ -1858,8 +2177,14 @@ impl App {
         });
         let resumed = self.resume_editor();
         let reader = self.controls.document;
+        // Set the final zoom before loading the new text/RTF, so RichEdit
+        // does not first need to lay it out at the previous zoom.
+        rich_edit::zoom(reader, self.zoom);
         let width_twips = self.document_width_twips();
-        let draft = self.tabs[self.active_tab].draft.as_deref();
+        let draft = self.tabs[self.active_tab]
+            .draft
+            .as_deref()
+            .map(String::as_str);
         rich_edit::read_only(reader, !self.wants_editor());
         if self.wants_editor() {
             let source = draft.unwrap_or(&self.document.source);
@@ -1867,7 +2192,8 @@ impl App {
                 draft.map_or(self.document.editor_char_count, |text| text.chars().count());
             self.rendered = None;
             self.live_lines = if self.live_enabled() {
-                live_markdown::lines(&file_edit::normalized(source))
+                prepared_live
+                    .unwrap_or_else(|| live_markdown::lines(&file_edit::normalized(source)))
             } else {
                 Vec::new()
             };
@@ -1935,9 +2261,14 @@ impl App {
                 rich_edit::select(reader, selection, false);
             }
         }
-        rich_edit::zoom(reader, self.zoom);
-        if let Some(old_position) = old_position {
-            rich_edit::set_position(reader, old_position);
+        if focus {
+            unsafe { SetFocus(reader) };
+        }
+        if let Some(position) = position.or(old_position) {
+            let current = rich_edit::position(reader);
+            if position.x != current.x || position.y != current.y {
+                rich_edit::set_position(reader, position);
+            }
         }
         self.width_twips = width_twips;
         if !self.editable() {
@@ -2106,6 +2437,11 @@ impl App {
     fn queue_edit(&mut self) {
         self.scroll_motion = None;
         self.edit_pending = true;
+        if self.draft_deadline.is_none() {
+            self.draft_deadline =
+                Some(Instant::now() + Duration::from_millis(DRAFT_MAX_DELAY.into()));
+            self.set_draft_timer(DRAFT_MAX_DELAY);
+        }
         unsafe { SetTimer(self.window, EDIT_TIMER, 160, None) };
     }
 
@@ -2124,9 +2460,14 @@ impl App {
         self.char_count = source.chars().count();
         let tab = &mut self.tabs[self.active_tab];
         let was_dirty = tab.draft.is_some();
-        tab.draft =
-            (!file_edit::matches_normalized(&self.document.source, &source)).then_some(source);
-        if was_dirty != tab.draft.is_some() {
+        if file_edit::matches_normalized(&self.document.source, &source) {
+            tab.draft = None;
+        } else if tab.draft.as_deref() != Some(&source) {
+            tab.draft = Some(Arc::new(source));
+        }
+        let is_dirty = tab.draft.is_some();
+        self.defer_draft_checkpoint();
+        if was_dirty != is_dirty {
             self.update_title();
             self.redraw_tab_strip();
         }
@@ -2536,40 +2877,43 @@ impl App {
     }
 
     fn save_tab(&mut self, index: usize, choose_path: bool) -> bool {
+        self.save_tab_with_encoding(index, choose_path, None)
+    }
+
+    fn save_tab_with_encoding(
+        &mut self,
+        index: usize,
+        choose_path: bool,
+        encoding: Option<file_edit::SaveEncoding>,
+    ) -> bool {
         self.flush_edit();
+        if let Err(error) = self.tabs[index].load() {
+            alert(self.window, &error);
+            return false;
+        }
         let tab = &self.tabs[index];
         if !tab.document.can_edit() {
             return true;
         }
         let markdown = tab.document.is_markdown();
-        let path = if choose_path || tab.document.path.is_none() {
+        let path = if choose_path || tab.recovery_fork || tab.document.path.is_none() {
             let mut dialog = rfd::FileDialog::new()
                 .set_title("Save document")
                 .set_file_name(&tab.document.title);
-            for (name, extensions) in if markdown {
-                [
-                    ("Markdown documents", &["md", "markdown"][..]),
-                    ("Plain text", &["txt"][..]),
-                ]
-            } else {
-                [
-                    ("Plain text", &["txt"][..]),
-                    ("Markdown documents", &["md", "markdown"][..]),
-                ]
-            } {
-                dialog = dialog.add_filter(name, extensions);
-            }
+            // On Windows rfd installs the first filter as a forced default
+            // extension. Use its All Files dialog and suggest the current
+            // filename above so a deliberate extensionless name stays intact.
             if let Some(parent) = tab.document.path.as_deref().and_then(Path::parent) {
                 dialog = dialog.set_directory(parent);
             }
-            let Some(mut path) = dialog.save_file() else {
+            let Some(path) = dialog.save_file() else {
                 return false;
             };
-            if path.extension().is_none() {
-                path.set_extension(if markdown { "md" } else { "txt" });
-            }
             if !is_supported(&path) {
-                alert(self.window, "Use a .txt, .md, or .markdown extension.");
+                alert(
+                    self.window,
+                    "Choose .md, .markdown, .txt, .log, .ini, .cfg, .json, or a filename without an extension.",
+                );
                 return false;
             }
             path
@@ -2581,8 +2925,22 @@ impl App {
         } else {
             return false;
         };
+        if tab.recovery_fork
+            && tab
+                .document
+                .path
+                .as_deref()
+                .is_some_and(|original| same_file(original, &path))
+        {
+            alert(
+                self.window,
+                "Save this recovered copy under a different name.",
+            );
+            return false;
+        }
         if self.tabs.iter().enumerate().any(|(other, tab)| {
             other != index
+                && !tab.recovery_fork
                 && tab
                     .document
                     .path
@@ -2597,31 +2955,36 @@ impl App {
         let source = tab
             .draft
             .as_deref()
-            .map(Cow::Borrowed)
+            .map(|text| Cow::Borrowed(text.as_str()))
             .unwrap_or_else(|| file_edit::normalized(&tab.document.source));
-        let result = if tab
+        let original = tab
             .document
             .path
-            .as_ref()
-            .is_some_and(|old| same_file(old, &path))
-        {
-            file_edit::save(
-                &tab.document,
-                tab.document.path.as_deref().unwrap_or(&path),
-                &source,
-            )
-        } else {
-            file_edit::save_as(&tab.document, &path, &source)
+            .as_deref()
+            .filter(|old| same_file(old, &path));
+        let result = match (original, encoding) {
+            (Some(old), None) => file_edit::save(&tab.document, old, &source),
+            (Some(old), Some(encoding)) => {
+                file_edit::save_with_encoding(&tab.document, old, &source, encoding)
+            }
+            (None, None) => file_edit::save_as(&tab.document, &path, &source),
+            (None, Some(encoding)) => {
+                file_edit::save_as_with_encoding(&tab.document, &path, &source, encoding)
+            }
         };
         match result {
             Ok(document) => {
                 let changed_format = markdown != document.is_markdown();
                 let tab = &mut self.tabs[index];
-                tab.document = Rc::new(document);
+                tab.document = Arc::new(document);
                 tab.draft = None;
+                // A background lease may still be in flight; it is joined
+                // before discarding the old baseline below.
+                tab.recovery_stale = true;
+                tab.recovery_fork = false;
                 tab.width = tab_width(&tab.document.title);
                 if index == self.active_tab {
-                    self.document = Rc::clone(&tab.document);
+                    self.document = Arc::clone(&tab.document);
                     if changed_format {
                         tab.reading = false;
                         if let Err(error) = self.refresh(true) {
@@ -2634,7 +2997,7 @@ impl App {
                 }
                 self.redraw_tab_strip();
                 self.save_session();
-                true
+                self.clear_recovery(index)
             }
             Err(error) => {
                 alert(
@@ -2649,7 +3012,7 @@ impl App {
     fn confirm_tab(&mut self, index: usize) -> bool {
         self.flush_edit();
         let tab = &self.tabs[index];
-        if tab.draft.is_none() {
+        if !tab.dirty() {
             return true;
         }
         match text_tools::confirm_save(self.window, &tab.document.title) {
@@ -2665,6 +3028,9 @@ impl App {
         }
         match Document::open(path) {
             Ok(document) => {
+                if !self.clear_recovery(self.active_tab) {
+                    return;
+                }
                 if back {
                     self.trail.pop();
                 } else if let Some(previous) = self
@@ -2675,9 +3041,10 @@ impl App {
                 {
                     self.trail.push(previous.clone());
                 }
-                self.document = Rc::new(document);
-                self.tabs[self.active_tab].document = Rc::clone(&self.document);
+                self.document = Arc::new(document);
+                self.tabs[self.active_tab].document = Arc::clone(&self.document);
                 self.tabs[self.active_tab].draft = None;
+                self.tabs[self.active_tab].recovery_fork = false;
                 self.tabs[self.active_tab].editor = None;
                 self.tabs[self.active_tab].caret = CharRange::default();
                 self.tabs[self.active_tab].width = tab_width(&self.document.title);
@@ -2801,9 +3168,13 @@ impl App {
             OPEN => {
                 let mut dialog = rfd::FileDialog::new()
                     .set_title("Open a document")
-                    .add_filter("Supported documents", &["md", "markdown", "txt"])
+                    .add_filter(
+                        "Supported documents",
+                        &["md", "markdown", "txt", "log", "ini", "cfg", "json"],
+                    )
                     .add_filter("Markdown documents", &["md", "markdown"])
-                    .add_filter("Plain text", &["txt"]);
+                    .add_filter("Plain text", &["txt", "log", "ini", "cfg", "json"])
+                    .add_filter("All files (including extensionless)", &["*"]);
                 if let Some(parent) = self.document.path.as_deref().and_then(Path::parent) {
                     dialog = dialog.set_directory(parent);
                 }
@@ -2814,10 +3185,16 @@ impl App {
             SAVE | SAVE_AS => {
                 self.save_tab(self.active_tab, id == SAVE_AS);
             }
+            SAVE_WITH_ENCODING => {
+                unsafe { PostMessageW(self.window, SHOW_SAVE_ENCODINGS, 0, 0) };
+            }
+            SAVE_AS_UTF8..=SAVE_AS_UTF16_BE => {
+                self.save_tab_with_encoding(self.active_tab, true, save_encoding(id));
+            }
             SAVE_ALL => {
                 self.flush_edit();
                 for index in 0..self.tabs.len() {
-                    if self.tabs[index].draft.is_some() && !self.save_tab(index, false) {
+                    if self.tabs[index].dirty() && !self.save_tab(index, false) {
                         break;
                     }
                 }
@@ -2833,6 +3210,7 @@ impl App {
                 let source = self.tabs[self.active_tab]
                     .draft
                     .as_deref()
+                    .map(String::as_str)
                     .unwrap_or(&self.document.source);
                 if let Err(error) = self.printing.print(self.window, &self.document, source) {
                     alert(self.window, &error);
@@ -3372,21 +3750,64 @@ fn initial_size(settings: WindowSettings, dpi: i32) -> (i32, i32) {
     )
 }
 
+struct StartupTab {
+    document: Document,
+    draft: Option<String>,
+    recovery: Option<draft_store::Draft>,
+    recovery_fork: bool,
+    session_id: Option<String>,
+    position: POINT,
+    deferred: bool,
+}
+
+impl StartupTab {
+    fn new(document: Document) -> Self {
+        Self {
+            document,
+            draft: None,
+            recovery: None,
+            recovery_fork: false,
+            session_id: None,
+            position: POINT { x: 0, y: 0 },
+            deferred: false,
+        }
+    }
+
+    fn restore(path: PathBuf) -> Result<Self, String> {
+        let path = Document::absolute_path(&path)?;
+        let mut tab = Self::new(Document::from_source(String::new(), Some(path)));
+        tab.deferred = true;
+        Ok(tab)
+    }
+
+    fn into_tab(self) -> Tab {
+        let mut tab = Tab::new(Arc::new(self.document));
+        if let Some(id) = self.session_id {
+            tab.session_id = id;
+        }
+        tab.position = self.position;
+        tab.draft = self.draft.map(Arc::new);
+        if let Some(text) = &tab.draft {
+            tab.last_checkpoint = Arc::downgrade(text);
+        }
+        tab.recovery = self.recovery;
+        tab.recovery_fork = self.recovery_fork;
+        tab.deferred = self.deferred;
+        tab
+    }
+}
+
 struct Startup {
-    tabs: Vec<Tab>,
+    tabs: Vec<StartupTab>,
     active: usize,
     zoom: u32,
     error: Option<String>,
     session_base: Option<session::Workspace>,
 }
 
-/// Start just one read concurrently with UI setup. Other paths stay ordered
-/// and run on demand, rather than opening an unbounded number of files at once.
-fn startup_files(
-    args: impl Iterator<Item = std::ffi::OsString>,
-) -> (bool, impl Iterator<Item = Result<Document, String>>) {
+fn startup_paths(args: impl Iterator<Item = std::ffi::OsString>) -> (bool, Vec<PathBuf>) {
     let mut separate = false;
-    let paths: Vec<_> = args
+    let paths = args
         .filter_map(|arg| {
             if arg == "--new-window" {
                 separate = true;
@@ -3396,20 +3817,36 @@ fn startup_files(
             }
         })
         .collect();
-    let mut first = paths.first().and_then(|path| {
-        let path = path.clone();
-        std::thread::Builder::new()
-            .name("open-document".into())
-            .spawn(move || Document::open(&path))
-            .ok()
+    (separate, paths)
+}
+
+fn prepare_workspace(
+    directory: Option<&Path>,
+    separate: bool,
+    paths: &[PathBuf],
+) -> (Startup, MarkdownMode, Option<Vec<live_markdown::Line>>) {
+    let live = read_view_option(directory, "markdown.txt");
+    let startup = open_workspace(directory, separate, paths);
+    let tab = &startup.tabs[startup.active];
+    let doc = &tab.document;
+    let prepared = (live && doc.is_markdown() && doc.can_edit()).then(|| {
+        let source = tab.draft.as_deref().unwrap_or(&doc.source);
+        live_markdown::lines(&file_edit::normalized(source))
     });
-    let files = paths.into_iter().map(move |path| match first.take() {
-        Some(worker) => worker
-            .join()
-            .unwrap_or_else(|_| Err("The document loader stopped unexpectedly.".into())),
-        None => Document::open(&path),
-    });
-    (separate, files)
+    let mode = if live {
+        MarkdownMode::Live
+    } else {
+        MarkdownMode::Source
+    };
+    (startup, mode, prepared)
+}
+
+fn open_workspace(directory: Option<&Path>, separate: bool, paths: &[PathBuf]) -> Startup {
+    startup_tabs(
+        directory,
+        separate,
+        paths.iter().map(|path| Document::open(path)),
+    )
 }
 
 fn startup_tabs(
@@ -3426,17 +3863,17 @@ fn startup_tabs(
         let mut path_indices = std::collections::HashMap::<PathBuf, usize>::new();
         for (index, saved) in workspace.tabs.iter().enumerate() {
             let mut tab = match saved.path() {
-                Some(path) => match Tab::restore(path) {
+                Some(path) => match StartupTab::restore(path) {
                     Ok(tab) => tab,
                     Err(_) => continue,
                 },
-                None => Tab::new(Rc::new(
+                None => StartupTab::new(
                     saved
                         .untitled
                         .map_or_else(Document::welcome, Document::untitled),
-                )),
+                ),
             };
-            tab.session_id = saved.id.clone();
+            tab.session_id = Some(saved.id.clone());
             if let Some(path) = &tab.document.path {
                 // Check same-spelling and case variants from older sessions
                 // without probing unrelated deferred documents or network paths.
@@ -3444,7 +3881,7 @@ fn startup_tabs(
                 if let Some(&other) = path_indices.get(&key)
                     && tabs
                         .get(other)
-                        .and_then(|t: &Tab| t.document.path.as_deref())
+                        .and_then(|t: &StartupTab| t.document.path.as_deref())
                         .is_some_and(|p| same_file(path, p))
                 {
                     if index == workspace.active {
@@ -3467,30 +3904,92 @@ fn startup_tabs(
         && let Some(document) =
             read_recent_document(directory).and_then(|path| Document::open(&path).ok())
     {
-        tabs.push(Tab::new(Rc::new(document)));
+        tabs.push(StartupTab::new(document));
+    }
+
+    let mut error = None;
+    if !separate && let Some(directory) = directory {
+        match draft_store::recover(directory) {
+            Ok(recovery) => {
+                if let Some(problem) = recovery.errors.first() {
+                    error = Some(format!(
+                        "Some saved drafts could not be restored. The recovery files were not removed.\n\n{problem}"
+                    ));
+                }
+                let had_session = session_base
+                    .as_ref()
+                    .and_then(|ws| ws.tabs.get(ws.active))
+                    .is_some();
+                let mut first_recovery = None;
+                for recovered in recovery.drafts {
+                    // Prefer the previous session tab, but never let two
+                    // independent recovery snapshots overwrite one another.
+                    let by_id = tabs.iter().position(|tab| {
+                        tab.recovery.is_none()
+                            && tab.session_id.as_deref() == Some(&recovered.session_id)
+                            && tab.document.path == recovered.document.path
+                    });
+                    // Normal recovery has the saved session ID. Do not probe
+                    // unrelated offline paths just to rediscover that match.
+                    let by_path = if by_id.is_none() {
+                        recovered.document.path.as_deref().and_then(|path| {
+                            find_tab_path(tabs.iter().map(|tab| tab.document.path.as_deref()), path)
+                        })
+                    } else {
+                        None
+                    };
+                    let matched = by_id.or(by_path.filter(|&index| tabs[index].recovery.is_none()));
+                    if let Some(index) = matched {
+                        let tab = &mut tabs[index];
+                        tab.document = recovered.document;
+                        tab.deferred = true;
+                        tab.recovery = Some(recovered.draft);
+                        first_recovery.get_or_insert(index);
+                        continue;
+                    }
+                    let mut tab = StartupTab::new(recovered.document);
+                    tab.recovery_fork = by_path.is_some();
+                    let id = recovered.session_id;
+                    tab.session_id =
+                        (!tabs.iter().any(|t| t.session_id.as_deref() == Some(&id))).then_some(id);
+                    tab.deferred = true;
+                    tab.recovery = Some(recovered.draft);
+                    first_recovery.get_or_insert(tabs.len());
+                    tabs.push(tab);
+                }
+                if !had_session && let Some(index) = first_recovery {
+                    active = index;
+                }
+            }
+            Err(problem) => {
+                error = Some(format!(
+                    "Could not restore saved drafts. The recovery files were not removed.\n\n{problem}"
+                ));
+            }
+        }
     }
 
     let mut explicit_tab = None;
-    let mut error = None;
     for opened in files {
         match opened {
             Ok(document) => {
-                let index = if let Some(index) = document
-                    .path
-                    .as_deref()
-                    .and_then(|p| tab_for_path(&tabs, p))
-                {
-                    if tabs[index].deferred {
-                        tabs[index].document = Rc::new(document);
+                let index = if let Some(index) = document.path.as_deref().and_then(|p| {
+                    find_tab_path(tabs.iter().map(|tab| tab.document.path.as_deref()), p)
+                }) {
+                    if tabs[index].deferred && tabs[index].recovery.is_none() {
+                        tabs[index].document = document;
                         tabs[index].deferred = false;
                     }
                     index
-                } else if tabs.len() == 1 && tabs[0].document.path.is_none() {
-                    tabs[0] = Tab::new(Rc::new(document));
+                } else if tabs.len() == 1
+                    && tabs[0].document.path.is_none()
+                    && tabs[0].recovery.is_none()
+                {
+                    tabs[0] = StartupTab::new(document);
                     0
                 } else {
                     let index = tabs.len();
-                    tabs.push(Tab::new(Rc::new(document)));
+                    tabs.push(StartupTab::new(document));
                     index
                 };
                 explicit_tab.get_or_insert(index);
@@ -3500,7 +3999,30 @@ fn startup_tabs(
             }
         }
     }
-    let (active, _) = load_available_tab(&mut tabs, explicit_tab.unwrap_or(active), separate);
+    let active = tab_load_order(tabs.len(), explicit_tab.unwrap_or(active))
+        .find(|&index| {
+            let tab = &mut tabs[index];
+            if tab.deferred {
+                match load_tab_content(&tab.document, tab.recovery.as_ref()) {
+                    Ok((document, draft)) => {
+                        tab.document = document;
+                        tab.draft = draft;
+                    }
+                    Err(problem) => {
+                        if tab.recovery.is_some() {
+                            error.get_or_insert(problem);
+                        }
+                        return false;
+                    }
+                }
+                tab.deferred = false;
+            }
+            true
+        })
+        .unwrap_or_else(|| {
+            tabs.push(StartupTab::new(empty_workspace(separate)));
+            tabs.len() - 1
+        });
     Startup {
         tabs,
         active,
@@ -3516,8 +4038,7 @@ fn load_available_tab(
     separate: bool,
 ) -> (usize, Option<String>) {
     let mut error = None;
-    let first = preferred.min(tabs.len().saturating_sub(1));
-    for index in (first..tabs.len()).chain((0..first).rev()) {
+    for index in tab_load_order(tabs.len(), preferred) {
         match tabs[index].load() {
             Ok(()) => return (index, error),
             Err(message) => {
@@ -3525,13 +4046,21 @@ fn load_available_tab(
             }
         }
     }
-    let document = if separate {
+    tabs.push(Tab::new(Arc::new(empty_workspace(separate))));
+    (tabs.len() - 1, error)
+}
+
+fn tab_load_order(count: usize, preferred: usize) -> impl Iterator<Item = usize> {
+    let first = preferred.min(count.saturating_sub(1));
+    (first..count).chain((0..first).rev())
+}
+
+fn empty_workspace(separate: bool) -> Document {
+    if separate {
         Document::untitled(false)
     } else {
         Document::welcome()
-    };
-    tabs.push(Tab::new(Rc::new(document)));
-    (tabs.len() - 1, error)
+    }
 }
 
 fn read_recent_document(directory: Option<&Path>) -> Option<PathBuf> {
@@ -3609,6 +4138,7 @@ fn menu_entries(menu: Menu) -> &'static [(usize, &'static str)] {
             (0, ""),
             (SAVE, "Save\tCtrl+S"),
             (SAVE_AS, "Save as…\tCtrl+Shift+S"),
+            (SAVE_WITH_ENCODING, "Save as with encoding…"),
             (SAVE_ALL, "Save all\tCtrl+Alt+S"),
             (RELOAD, "Reload\tCtrl+R"),
             (0, ""),
@@ -3660,7 +4190,23 @@ const TAB_MENU: &[(usize, &str)] = &[
     (CLOSE_TABS_RIGHT, "Close tabs to the right"),
 ];
 
+const SAVE_ENCODINGS_MENU: &[(usize, &str)] = &[
+    (SAVE_AS_UTF8, "UTF-8"),
+    (SAVE_AS_UTF8_BOM, "UTF-8 with BOM"),
+    (SAVE_AS_UTF16_LE, "UTF-16 LE"),
+    (SAVE_AS_UTF16_BE, "UTF-16 BE"),
+];
+
 fn show_menu(state: &RefCell<App>, window: HWND, menu: Menu) {
+    show_anchored_menu(state, window, menu, menu_entries(menu));
+}
+
+fn show_anchored_menu(
+    state: &RefCell<App>,
+    window: HWND,
+    menu: Menu,
+    entries: &[(usize, &'static str)],
+) {
     let Ok(app) = state.try_borrow() else { return };
     let Some(slot) = app
         .chrome()
@@ -3675,7 +4221,7 @@ fn show_menu(state: &RefCell<App>, window: HWND, menu: Menu) {
         y: slot.area.bottom + app.px(3),
     };
     drop(app);
-    show_popup(state, window, menu_entries(menu), anchor, None);
+    show_popup(state, window, entries, anchor, None);
 }
 
 fn show_popup(
@@ -3706,8 +4252,10 @@ fn show_popup(
             enabled: match command {
                 0 => false,
                 RELOAD => app.document.path.is_some(),
-                SAVE | SAVE_AS | PRINT => app.document.can_edit(),
-                SAVE_ALL => app.edit_pending || app.tabs.iter().any(|tab| tab.draft.is_some()),
+                SAVE | SAVE_AS | PRINT | SAVE_WITH_ENCODING | SAVE_AS_UTF8..=SAVE_AS_UTF16_BE => {
+                    app.document.can_edit()
+                }
+                SAVE_ALL => app.edit_pending || app.tabs.iter().any(Tab::dirty),
                 TOGGLE_MARKDOWN | READING_VIEW => {
                     app.document.can_edit() && app.document.is_markdown()
                 }
@@ -3726,6 +4274,8 @@ fn show_popup(
                 _ => true,
             },
             checked: match command {
+                SAVE_AS_UTF8..=SAVE_AS_UTF16_BE => save_encoding(command)
+                    .is_some_and(|encoding| app.document.encoding == encoding.label()),
                 TOGGLE_WRAP => app.word_wrap,
                 SEARCH_CASE => app.find_case,
                 SEARCH_WRAP => app.find_wrap,
@@ -3972,6 +4522,12 @@ unsafe extern "system" fn window_proc(
             }
             return 0;
         }
+        SHOW_SAVE_ENCODINGS => {
+            if let Some(state) = app_state {
+                show_anchored_menu(state, window, Menu::File, SAVE_ENCODINGS_MENU);
+            }
+            return 0;
+        }
         WM_NCCALCSIZE | WM_NCPAINT => return 0,
         WM_NCACTIVATE => return 1,
         WM_NCHITTEST => return hit_test(window, long),
@@ -3980,10 +4536,16 @@ unsafe extern "system" fn window_proc(
                 let Ok(mut app) = state.try_borrow_mut() else {
                     return 0;
                 };
-                if !(0..app.tabs.len()).all(|index| app.confirm_tab(index)) {
+                app.apply_pending_markdown();
+                if let Err(error) = app.keep_drafts_on_exit() {
+                    alert(
+                        window,
+                        &format!(
+                            "Could not keep your unsaved changes. This window will stay open. Save the document, or close its tab to choose Discard.\n\n{error}"
+                        ),
+                    );
                     return 0;
                 }
-                app.apply_pending_markdown();
                 app.save_markdown_preference();
                 save_window_settings(&app);
                 app.save_session();
@@ -4043,7 +4605,7 @@ unsafe extern "system" fn window_proc(
                             .tabs
                             .iter()
                             .map(|tab| {
-                                if tab.draft.is_some() {
+                                if tab.dirty() {
                                     std::borrow::Cow::Owned(format!("• {}", tab.document.title))
                                 } else {
                                     std::borrow::Cow::Borrowed(tab.document.title.as_str())
@@ -4245,6 +4807,18 @@ unsafe extern "system" fn window_proc(
                 app.flush_edit();
                 return 0;
             }
+            WM_TIMER if word == DRAFT_TIMER => {
+                if app.edit_pending && app.draft_deadline.is_some_and(|due| Instant::now() < due) {
+                    app.defer_draft_checkpoint();
+                } else {
+                    // Continuous typing cannot postpone crash recovery
+                    // indefinitely, even when it keeps resetting EDIT_TIMER.
+                    app.draft_deadline = None;
+                    app.flush_edit();
+                    app.checkpoint_drafts();
+                }
+                return 0;
+            }
             WM_TIMER if word == SCROLL_TIMER => {
                 app.animation_frame();
                 return 0;
@@ -4390,13 +4964,29 @@ fn file_id(path: &Path) -> Option<(u32, u32, u32)> {
 }
 
 fn tab_for_path(tabs: &[Tab], requested: &Path) -> Option<usize> {
+    find_tab_path(
+        tabs.iter().map(|tab| {
+            if tab.recovery_fork {
+                None
+            } else {
+                tab.document.path.as_deref()
+            }
+        }),
+        requested,
+    )
+}
+
+fn find_tab_path<'a>(
+    mut paths: impl Iterator<Item = Option<&'a Path>>,
+    requested: &Path,
+) -> Option<usize> {
     // First matching tab wins, even if an older session lists two hard links.
     // Identify the requested file at most once and only for a different
     // spelling; an exact match in the first tab needs no disk access.
     let id = std::cell::OnceCell::new();
     let canonical = std::cell::OnceCell::new();
-    tabs.iter().position(|tab| {
-        let Some(path) = tab.document.path.as_deref() else {
+    paths.position(|path| {
+        let Some(path) = path else {
             return false;
         };
         if path == requested {
@@ -4544,8 +5134,8 @@ mod settings_tests {
             second.clone().into_os_string(),
             first.clone().into_os_string(),
         ];
-        let (separate, files) = startup_files(args.into_iter());
-        let startup = startup_tabs(None, separate, files);
+        let (separate, paths) = startup_paths(args.into_iter());
+        let startup = open_workspace(None, separate, &paths);
         assert!(separate);
         assert!(startup.error.is_some());
         assert_eq!(startup.active, 0);
@@ -4554,15 +5144,131 @@ mod settings_tests {
         assert_eq!(startup.tabs[1].document.source, "# Second");
         let alias = dir.join("alias.txt");
         fs::hard_link(&first, &alias).unwrap();
-        assert_eq!(tab_for_path(&startup.tabs, &alias), Some(0));
-        assert_eq!(tab_for_path(&startup.tabs, &second), Some(1));
+        let tabs: Vec<_> = startup.tabs.into_iter().map(StartupTab::into_tab).collect();
+        assert_eq!(tab_for_path(&tabs, &alias), Some(0));
+        assert_eq!(tab_for_path(&tabs, &second), Some(1));
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn startup_reads_only_selected_existing_session_document() {
+        let dir = env::temp_dir().join(format!("viewer-session-{}", session::new_tab_id()));
+        fs::create_dir(&dir).unwrap();
+        let other = dir.join("other.txt");
+        let missing = dir.join("missing.md");
+        let active = dir.join("active.md");
+        fs::write(&other, "Not loaded at startup").unwrap();
+        fs::write(&active, "**Live** 🦀\r\n").unwrap();
+        fs::write(dir.join("markdown.txt"), "on").unwrap();
+        let workspace = session::Workspace {
+            tabs: vec![
+                session::Tab::new("other", Some(&other), [0, 0], None),
+                session::Tab::new("missing", Some(&missing), [0, 0], None),
+                session::Tab::new("active", Some(&active), [0, 400], None),
+            ],
+            active: 1,
+            zoom: 140,
+        };
+        fs::write(
+            dir.join("session.json"),
+            serde_json::to_vec(&workspace).unwrap(),
+        )
+        .unwrap();
+        let (startup, _, _) = prepare_workspace(Some(&dir), false, &[]);
+        assert_eq!(startup.active, 2);
+        assert!(startup.tabs[0].deferred);
+        assert!(startup.tabs[1].deferred);
+        assert!(!startup.tabs[2].deferred);
+        assert_eq!(startup.tabs[2].document.source, "**Live** 🦀\r\n");
+        assert_eq!(startup.tabs[2].position.y, 400);
+        assert_eq!(startup.zoom, 140);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn background_checkpoint_keeps_exactly_the_latest_snapshot() {
+        let directory =
+            env::temp_dir().join(format!("viewer-checkpoint-{}", session::new_tab_id()));
+        fs::create_dir(&directory).unwrap();
+        let initial = Arc::new("first snapshot".to_owned());
+        let latest = Arc::new("last snapshot 🌷\n".to_owned());
+        let first = Arc::downgrade(&initial);
+        assert!(same_snapshot(&first, &initial));
+        assert!(!same_snapshot(&first, &latest));
+        let baseline = Arc::new(Document::untitled(true));
+        let settings = directory.clone();
+        let expected = Arc::clone(&latest);
+        std::thread::spawn(move || {
+            let mut work = CheckpointJob {
+                directory: settings,
+                id: "worker-test".to_owned(),
+                baseline,
+                text: initial,
+                recovery: None,
+            };
+            work.write().unwrap();
+            work.text = latest;
+            work.write().unwrap();
+            // The worker exits without deleting recovery, as on a crash.
+        })
+        .join()
+        .unwrap();
+        let recovered = draft_store::recover(&directory).unwrap();
+        assert!(recovered.errors.is_empty());
+        assert_eq!(recovered.drafts.len(), 1);
+        assert_eq!(recovered.drafts[0].draft.restore().unwrap().1, *expected);
+        drop(recovered);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn startup_recovers_untitled_and_keeps_external_file_as_original_baseline() {
+        let directory = env::temp_dir().join(format!("viewer-recovery-{}", session::new_tab_id()));
+        fs::create_dir(&directory).unwrap();
+        let path = directory.join("disk.txt");
+        fs::write(&path, "original\r\n").unwrap();
+        let doc = Document::open(&path).unwrap();
+        let inactive_text = "# Title 🌷\n".repeat(220_000);
+        {
+            let mut store = draft_store::Draft::create(&directory).unwrap();
+            store.checkpoint("disk", &doc, "unsaved 🦀\n").unwrap();
+            let mut store = draft_store::Draft::create(&directory).unwrap();
+            store
+                .checkpoint("new", &Document::untitled(true), &inactive_text)
+                .unwrap();
+        }
+        fs::write(&path, "external change").unwrap();
+        let mut startup = open_workspace(Some(&directory), false, std::slice::from_ref(&path));
+        assert_eq!(startup.tabs.len(), 2);
+        let recovered = &startup.tabs[startup.active];
+        assert_eq!(recovered.document.path.as_deref(), Some(path.as_path()));
+        assert_eq!(recovered.document.source, "original\r\n");
+        assert_eq!(recovered.draft.as_deref(), Some("unsaved 🦀\n"));
+        assert_eq!(fs::read_to_string(path).unwrap(), "external change");
+        let index = startup
+            .tabs
+            .iter()
+            .position(|tab| tab.document.untitled == Some(true))
+            .unwrap();
+        assert!(startup.tabs[index].deferred);
+        assert!(startup.tabs[index].draft.is_none());
+        assert!(startup.tabs[index].document.source.is_empty());
+        let mut tabs: Vec<_> = startup.tabs.drain(..).map(StartupTab::into_tab).collect();
+        assert!(tabs[index].dirty());
+        tabs[index].load().unwrap();
+        assert_eq!(tabs[index].draft.as_deref(), Some(&inactive_text));
+        assert!(!tabs[index].deferred);
+        for tab in &mut tabs {
+            tab.recovery.as_mut().unwrap().discard().unwrap();
+        }
+        drop(tabs);
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
     fn deferred_tab_reads_only_on_activation_and_survives_a_failed_attempt() {
         let path = env::temp_dir().join(format!("sketio-deferred-{}.md", std::process::id()));
-        let mut tab = Tab::restore(path.clone()).unwrap();
+        let mut tab = StartupTab::restore(path.clone()).unwrap().into_tab();
         assert!(tab.deferred);
         assert_eq!(tab.document.path.as_deref(), Some(path.as_path()));
         assert!(tab.load().is_err());
@@ -4584,7 +5290,7 @@ mod settings_tests {
     #[test]
     fn unavailable_saved_tab_survives_fallback_and_loads_when_restored() {
         let path = std::env::temp_dir().join(format!("offline-{}.txt", session::new_tab_id()));
-        let mut tabs = vec![Tab::restore(path.clone()).unwrap()];
+        let mut tabs = vec![StartupTab::restore(path.clone()).unwrap().into_tab()];
         let (shown, error) = load_available_tab(&mut tabs, 0, false);
         assert!(error.is_some());
         assert_eq!(shown, 1);

@@ -57,9 +57,7 @@ impl<'a> PlainText<'a> {
                 .remaining
                 .floor_char_boundary(budget.min(self.remaining.len()));
             let chunk = &self.remaining[..end];
-            let escape = chunk
-                .bytes()
-                .position(|byte| !matches!(byte, 32..=126) || matches!(byte, b'\\' | b'{' | b'}'));
+            let escape = first_rtf_escape(chunk.as_bytes());
             let start = escape.unwrap_or(end);
             self.output.push_str(&chunk[..start]);
             self.remaining = &self.remaining[start..];
@@ -94,6 +92,43 @@ impl<'a> PlainText<'a> {
             self.closed = true;
         }
     }
+}
+
+fn first_rtf_escape(bytes: &[u8]) -> Option<usize> {
+    let literal = |&b: &u8| matches!(b, b' '..=b'~') && !matches!(b, b'\\' | b'{' | b'}');
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::*;
+        let (blocks, tail) = bytes.as_chunks::<16>();
+        // x86-64 guarantees SSE2. Only load full blocks; the tail is scalar.
+        unsafe {
+            let below = _mm_set1_epi8(32);
+            let above = _mm_set1_epi8(126);
+            let slash = _mm_set1_epi8(b'\\' as i8);
+            let open = _mm_set1_epi8(b'{' as i8);
+            let close = _mm_set1_epi8(b'}' as i8);
+            for (index, block) in blocks.iter().enumerate() {
+                let v = _mm_loadu_si128(block.as_ptr().cast());
+                let non_literal = _mm_or_si128(
+                    // Bytes ≥128 are negative in this signed comparison.
+                    _mm_or_si128(_mm_cmpgt_epi8(below, v), _mm_cmpgt_epi8(v, above)),
+                    _mm_or_si128(
+                        _mm_cmpeq_epi8(v, slash),
+                        _mm_or_si128(_mm_cmpeq_epi8(v, open), _mm_cmpeq_epi8(v, close)),
+                    ),
+                );
+                let mask = _mm_movemask_epi8(non_literal) as u32;
+                if mask != 0 {
+                    return Some(index * 16 + mask.trailing_zeros() as usize);
+                }
+            }
+        }
+        tail.iter()
+            .position(|byte| !literal(byte))
+            .map(|at| blocks.len() * 16 + at)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    bytes.iter().position(|byte| !literal(byte))
 }
 
 pub struct Paragraph {
@@ -261,7 +296,65 @@ fn write_unit(output: &mut String, unit: u16) {
             output.push(ch);
         }
         _ => {
-            let _ = write!(output, r"\u{}?", unit as i16);
+            write_signed_unit(output, unit as i16);
+        }
+    }
+}
+
+/// Write the same signed UTF-16 RTF control word without dynamic formatting
+/// for every non-ASCII code unit. The longest word is \u-32768?.
+fn write_signed_unit(output: &mut String, unit: i16) {
+    let mut buffer = [0; 9];
+    let mut at = buffer.len() - 1;
+    buffer[at] = b'?';
+    let mut remaining = unit.unsigned_abs();
+    loop {
+        at -= 1;
+        buffer[at] = b'0' + (remaining % 10) as u8;
+        remaining /= 10;
+        if remaining == 0 {
+            break;
+        }
+    }
+    if unit.is_negative() {
+        at -= 1;
+        buffer[at] = b'-';
+    }
+    at -= 2;
+    buffer[at..at + 2].copy_from_slice(b"\\u");
+    // All initialized bytes in this suffix are visibly ASCII above.
+    output.push_str(unsafe { std::str::from_utf8_unchecked(&buffer[at..]) });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fast_control_words_match_the_formatter_for_every_utf16_unit() {
+        let mut got = String::new();
+        let mut wanted = String::new();
+        for unit in i16::MIN..=i16::MAX {
+            got.clear();
+            wanted.clear();
+            write_signed_unit(&mut got, unit);
+            write!(wanted, r"\u{unit}?").unwrap();
+            assert_eq!(got, wanted, "UTF-16 unit {unit}");
+        }
+    }
+
+    #[test]
+    fn vector_escape_finder_matches_every_byte_at_each_alignment_and_tail() {
+        for len in 1..=49 {
+            for at in 0..len {
+                for byte in u8::MIN..=u8::MAX {
+                    let mut sample = [b'p'; 49];
+                    sample[at] = byte;
+                    let literal =
+                        matches!(byte, b' '..=b'~') && !matches!(byte, b'\\' | b'{' | b'}');
+                    assert_eq!(first_rtf_escape(&sample[..len]), (!literal).then_some(at));
+                }
+            }
         }
     }
 }

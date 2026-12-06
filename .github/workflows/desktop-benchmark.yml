@@ -9,6 +9,18 @@ permissions:
   contents: read
 
 jobs:
+  import-paths:
+    runs-on: windows-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Time Win32 import paths and test exact text
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal
+          cargo +stable test --release --locked compare_native_plain_import -- --ignored --nocapture --test-threads=1
   compare:
     runs-on: windows-latest
     timeout-minutes: 45
@@ -31,6 +43,11 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo +stable build --manifest-path candidate/Cargo.toml --release --locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Check text formats and draft recovery through the desktop app
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & ./candidate/tools/qa/run-workspace.ps1 -Candidate candidate/target/release/SketioViewer.exe
       - name: Compare native Windows startup and full-document read/edit/save
         shell: pwsh
         run: |

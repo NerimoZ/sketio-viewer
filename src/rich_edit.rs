@@ -116,23 +116,16 @@ pub fn new_text(control: HWND, source: &str, palette: Palette, limit: u64) {
         set_palette(control, palette);
         SendMessageW(control, WM_USER + 53, 0, limit as LPARAM);
     }
-    // SF_TEXT is literal: no RTF escaping, style runs or interpreted control
-    // words. Keep the RTF importer for characters which need our reversible
-    // RichEdit projection, including a literal leading BOM.
+    // Keep the Windows-measured faster RTF path first. SF_TEXT callback
+    // preparation is cheaper in Rust, but its native loading/layout was
+    // substantially slower end to end on normal large documents.
     let editable = !is_read_only(control);
     let streamed = (source.len() >= STREAM_TEXT_THRESHOLD
         || (editable && source.contains('\u{2029}')))
-        && if can_stream_plain(source) {
-            stream_in(control, source, SF_TEXT_UTF8).is_ok()
-                || stream_plain_rtf(control, source, palette)
-        } else {
-            // Keep the original fallback order for unusual text; in particular
-            // the native RTF importer rejects some read-only controls.
-            stream_plain_rtf(control, source, palette)
-                || (!source.starts_with('\u{feff}')
-                    && !crate::editor_text::needs_encoding(source)
-                    && stream_in(control, source, SF_TEXT_UTF8).is_ok())
-        };
+        && (stream_plain_rtf(control, source, palette)
+            || (!source.starts_with('\u{feff}')
+                && !crate::editor_text::needs_encoding(source)
+                && stream_in(control, source, SF_TEXT_UTF8).is_ok()));
     if !streamed {
         let source = crate::file_edit::normalized(source);
         let mut units = wide(&*source);
@@ -875,43 +868,116 @@ fn stream_in(control: HWND, source: &str, flags: WPARAM) -> std::io::Result<()> 
     Ok(())
 }
 
+#[cfg(test)]
 fn can_stream_plain(source: &str) -> bool {
-    // Only these leading bytes can start one of the special code points.
-    // Since source is valid UTF-8, continuation bytes never start a character.
-    // Ordinary ASCII, Cyrillic, CJK and emoji need no scalar decoding.
-    const CLASS: [u8; 256] = {
-        let mut table = [0; 256];
-        let mut i = 0;
-        while i < 32 {
-            if i != 9 && i != 10 && i != 13 {
-                table[i] = 1;
-            }
-            i += 1;
-        }
-        table[0x7f] = 1;
-        table[0xc2] = 2;
-        table[0xe2] = 2;
-        table[0xef] = 2;
-        table
-    };
     if source.starts_with('\u{feff}') {
         return false;
     }
     let bytes = source.as_bytes();
-    !bytes
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::*;
+        let prefix_limit = bytes.len().saturating_sub(2);
+        let (chunks, _) = bytes[..prefix_limit].as_chunks::<16>();
+        for (index, chunk) in chunks.iter().enumerate() {
+            // SAFETY: SSE2 is a baseline x86_64 feature. The unaligned reads
+            // of 16 bytes at offset+1 and offset+2 fit in the two excluded
+            // suffix bytes even for the block at the very end.
+            let (controls, leads) = unsafe {
+                let w = _mm_loadu_si128(chunk.as_ptr().cast());
+                let byte = |v| _mm_set1_epi8(v as i8);
+                let eq = |v| _mm_cmpeq_epi8(w, byte(v));
+                let c0 = _mm_cmpeq_epi8(_mm_and_si128(w, byte(0xe0)), _mm_setzero_si128());
+                let whitespace = _mm_or_si128(_mm_or_si128(eq(9), eq(10)), eq(13));
+                let controls = _mm_or_si128(_mm_andnot_si128(whitespace, c0), eq(127));
+
+                let c2 = eq(0xc2);
+                let e2 = eq(0xe2);
+                let ef = eq(0xef);
+                let mut leads = _mm_or_si128(_mm_or_si128(c2, e2), ef);
+                if _mm_movemask_epi8(leads) != 0 {
+                    let p = bytes.as_ptr().add(index * 16);
+                    let second = _mm_loadu_si128(p.add(1).cast());
+                    let third = _mm_loadu_si128(p.add(2).cast());
+                    let second_eq = |v| _mm_cmpeq_epi8(second, byte(v));
+                    let c1 = _mm_and_si128(
+                        c2,
+                        _mm_cmpeq_epi8(_mm_and_si128(second, byte(0xe0)), byte(0x80)),
+                    );
+                    let separators = _mm_and_si128(
+                        _mm_and_si128(e2, second_eq(0x80)),
+                        _mm_cmpeq_epi8(_mm_and_si128(third, byte(0xfe)), byte(0xa8)),
+                    );
+                    let fdd0_fdef = _mm_and_si128(
+                        second_eq(0xb7),
+                        _mm_or_si128(
+                            _mm_cmpeq_epi8(_mm_and_si128(third, byte(0xf0)), byte(0x90)),
+                            _mm_cmpeq_epi8(_mm_and_si128(third, byte(0xf0)), byte(0xa0)),
+                        ),
+                    );
+                    let fff9_ffff = _mm_and_si128(
+                        second_eq(0xbf),
+                        _mm_and_si128(
+                            _mm_cmpgt_epi8(third, byte(0xb8)),
+                            _mm_cmpgt_epi8(byte(0xc0), third),
+                        ),
+                    );
+                    let nonchars = _mm_and_si128(ef, _mm_or_si128(fdd0_fdef, fff9_ffff));
+                    leads = _mm_or_si128(_mm_or_si128(c1, separators), nonchars);
+                }
+                (_mm_movemask_epi8(controls), _mm_movemask_epi8(leads))
+            };
+            if controls | leads != 0 {
+                return false;
+            }
+        }
+        !scalar_stream_fallback(&bytes[chunks.len() * 16..])
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    !scalar_stream_fallback(bytes)
+}
+
+#[cfg(test)]
+fn scalar_stream_fallback(bytes: &[u8]) -> bool {
+    bytes
         .iter()
         .enumerate()
-        .any(|(i, &b)| match CLASS[b as usize] {
+        .any(|(i, &b)| match STREAM_CLASS[b as usize] {
             0 => false,
             1 => true,
-            _ => matches!(
-                &bytes[i..],
-                [0xc2, 0x80..=0x9f, ..] // C1 controls
-            | [0xe2, 0x80, 0xa8..=0xa9, ..] // U+2028/U+2029
-            | [0xef, 0xb7, 0x90..=0xaf, ..] // U+FDD0..FDEF
-            | [0xef, 0xbf, 0xb9..=0xbf, ..]
-            ), // U+FFF9..FFFF
+            _ => stream_lead_needs_fallback(&bytes[i..]),
         })
+}
+
+// Only these bytes can start one of the special code points.
+#[cfg(test)]
+const STREAM_CLASS: [u8; 256] = {
+    let mut table = [0; 256];
+    let mut i = 0;
+    while i < 32 {
+        if i != 9 && i != 10 && i != 13 {
+            table[i] = 1;
+        }
+        i += 1;
+    }
+    table[0x7f] = 1;
+    table[0xc2] = 2;
+    table[0xe2] = 2;
+    table[0xef] = 2;
+    table
+};
+
+#[inline]
+#[cfg(test)]
+fn stream_lead_needs_fallback(tail: &[u8]) -> bool {
+    // All of these byte values can only occur as UTF-8 leading bytes.
+    matches!(
+        tail,
+        [0xc2, 0x80..=0x9f, ..] // C1 controls
+        | [0xe2, 0x80, 0xa8..=0xa9, ..] // U+2028/U+2029
+        | [0xef, 0xb7, 0x90..=0xaf, ..] // U+FDD0..FDEF
+        | [0xef, 0xbf, 0xb9..=0xbf, ..]
+    ) // U+FFF9..FFFF
 }
 
 fn stream_plain_rtf(control: HWND, source: &str, palette: Palette) -> bool {
@@ -1207,15 +1273,32 @@ mod tests {
             "\u{ffff}",
         ] {
             assert!(!can_stream_plain(unusual), "{unusual:?}");
+            if !unusual.starts_with('\u{feff}') {
+                for offset in 0..32 {
+                    // Exercise both split code points at SIMD boundaries and
+                    // scalar tails, without making a UTF-8 byte cut.
+                    let text = format!("{}{unusual}界 x\r\n", "a".repeat(offset));
+                    assert!(!can_stream_plain(&text), "{text:?}");
+                }
+            }
         }
+        // Ordinary characters with the same UTF-8 lead bytes must not
+        // accidentally select the expensive RTF importer.
+        assert!(can_stream_plain(&"£ ‖ ﹏ 🦀\r\n".repeat(4096)));
         assert!(can_stream_plain("{\\rtf1}\r\n\n\r\tΔ界\u{10000}"));
     }
 
-    /// Run with --release --ignored --nocapture. This measures native import,
-    /// not filesystem I/O, process startup, first frame, or asynchronous work.
+    /// Native experiment only: cargo test --release compare_native_plain_import
+    /// -- --ignored --nocapture --test-threads=1
+    /// Full text, native layout, paint and the tail are verified; loader and
+    /// process startup are measured separately by tools/bench/run-native.ps1.
     #[test]
     #[ignore = "explicit native RichEdit import comparison"]
-    fn compare_native_plain_import_with_rtf() {
+    fn compare_native_plain_import() {
+        use windows_sys::Win32::Graphics::Gdi::UpdateWindow;
+        use windows_sys::Win32::UI::Controls::EM_GETLINECOUNT;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SW_SHOWNOACTIVATE, ShowWindow};
+
         let _ui = native_ui();
         let palette = Palette::new(false);
         let control = unsafe {
@@ -1235,56 +1318,133 @@ mod tests {
             )
         };
         assert!(!control.is_null());
-        read_only(control, false);
-        for (label, line) in [
+        unsafe { ShowWindow(control, SW_SHOWNOACTIVATE) };
+
+        #[repr(C)]
+        struct SetText {
+            flags: u32,
+            code_page: u32,
+        }
+
+        let paths = [
+            "RTF",
+            "UTF8-stream",
+            "UTF16-WM",
+            "UTF8-SETEX",
+            "UTF8-frozen",
+        ];
+        for (label, line, size) in [
             (
-                "ascii",
-                "An ordinary log line with a path C:\\users\\me and {braces}.\r\n",
+                "typical-ascii",
+                "Literal log line C:\\path {123456} [99]\r\n",
+                16 << 20,
             ),
             (
-                "unicode",
-                "Русский текст, 中文, 🦀, e\u{301} and literal {\\rtf1}.\r\n",
+                "mixed-unicode",
+                "Русский, 中文, 🦀, café, e\u{301}.\r\n",
+                4 << 20,
             ),
+            // Single logical line except for the tail marker. Keep it bounded
+            // so a pathological native reflow does not starve the whole run.
+            ("wrapped-long-line", "🦀 café e\u{301} 中文 ", 256 << 10),
         ] {
-            for size in [256 * 1024, 4 * 1024 * 1024, 16 * 1024 * 1024] {
-                let text = line.repeat(size / line.len());
-                let expected = crate::file_edit::normalized(&text);
-                let mut times = [Vec::new(), Vec::new()];
-                for round in 0..4 {
-                    for path in [round % 2, 1 - round % 2] {
-                        unsafe {
-                            SendMessageW(control, WM_SETTEXT, 0, wide("").as_ptr() as LPARAM);
-                            SendMessageW(
-                                control,
-                                WM_USER + 53,
-                                0,
-                                crate::document::DOCUMENT_LIMIT as LPARAM,
-                            );
+            let text = format!("{}\r\nEOF", line.repeat((size - 5) / line.len()));
+            let expected = crate::file_edit::normalized(&text);
+            let length = expected.encode_utf16().count();
+            let mut times: [Vec<f64>; 5] = Default::default();
+            for round in 0..3 {
+                for step in 0..paths.len() {
+                    let path = (step + round) % paths.len();
+                    unsafe {
+                        SendMessageW(control, WM_SETTEXT, 0, wide("").as_ptr() as LPARAM);
+                        SendMessageW(
+                            control,
+                            WM_USER + 53,
+                            0,
+                            crate::document::DOCUMENT_LIMIT as LPARAM,
+                        );
+                    }
+                    set_palette(control, palette);
+                    let started = std::time::Instant::now();
+                    let loaded = match path {
+                        0 => stream_plain_rtf(control, &text, palette),
+                        1 => {
+                            can_stream_plain(&text)
+                                && stream_in(control, &text, SF_TEXT_UTF8).is_ok()
                         }
-                        set_palette(control, palette);
-                        let started = std::time::Instant::now();
-                        if path == 0 {
-                            assert!(stream_plain_rtf(control, &text, palette));
-                        } else {
-                            assert!(can_stream_plain(&text));
-                            stream_in(control, &text, SF_TEXT_UTF8).unwrap();
+                        2 => {
+                            let units = wide(&*crate::file_edit::normalized(&text));
+                            unsafe {
+                                SendMessageW(control, WM_SETTEXT, 0, units.as_ptr() as LPARAM) != 0
+                            }
                         }
-                        let ms = started.elapsed().as_secs_f64() * 1000.0;
-                        assert!(source(control) == expected);
-                        if round != 0 {
-                            times[path].push(ms);
+                        3 => {
+                            // This API autodetects RTF. Ineligible when the input
+                            // starts with its signature, byte order mark, or NUL.
+                            let mut bytes = crate::file_edit::normalized(&text)
+                                .into_owned()
+                                .into_bytes();
+                            bytes.push(0);
+                            let request = SetText {
+                                flags: 0,
+                                code_page: 65001,
+                            };
+                            unsafe {
+                                SendMessageW(
+                                    control,
+                                    WM_USER + 97, // EM_SETTEXTEX
+                                    ptr::from_ref(&request) as WPARAM,
+                                    bytes.as_ptr() as LPARAM,
+                                ) == 1
+                            }
                         }
+                        4 => {
+                            let mut loaded = false;
+                            format_without_undo(control, || {
+                                loaded = can_stream_plain(&text)
+                                    && stream_in(control, &text, SF_TEXT_UTF8).is_ok()
+                            });
+                            loaded
+                        }
+                        _ => unreachable!(),
+                    };
+                    unsafe { UpdateWindow(control) };
+                    let import_and_paint = started.elapsed();
+                    // Request complete layout and inspect the last paragraph too:
+                    // measuring only the first screen can hide tail-layout costs.
+                    unsafe { SendMessageW(control, EM_GETLINECOUNT, 0, 0) };
+                    let tail = CharRange {
+                        start: length as i32 - 1,
+                        end: length as i32,
+                    };
+                    select(control, tail, true);
+                    let tail_reachable =
+                        selection(control) == tail && char_position(control, tail.start).is_some();
+                    let ms = started.elapsed().as_secs_f64() * 1000.0;
+                    let exact = loaded
+                        && tail_reachable
+                        && text_length(control) == length
+                        && source(control) == expected;
+                    if path == 0 {
+                        assert!(exact, "Production RTF path changed {label}");
+                    }
+                    println!(
+                        "{label} {} bytes {}: first paint {:.1} ms, with full layout {ms:.1} ms, exact={exact}",
+                        text.len(),
+                        paths[path],
+                        import_and_paint.as_secs_f64() * 1000.0,
+                    );
+                    if round != 0 && exact {
+                        times[path].push(ms);
                     }
                 }
-                for samples in &mut times {
-                    samples.sort_by(f64::total_cmp);
+            }
+            for (path, samples) in times.iter_mut().enumerate() {
+                samples.sort_by(f64::total_cmp);
+                if samples.len() == 2 {
+                    let median = (samples[0] + samples[1]) / 2.0;
+                    println!("{label} {} full-layout median: {median:.1} ms", paths[path]);
                 }
-                println!(
-                    "{label}: {} bytes, RTF {:.1} ms, plain {:.1} ms",
-                    text.len(),
-                    times[0][1],
-                    times[1][1]
-                );
             }
         }
         unsafe { DestroyWindow(control) };

@@ -13,7 +13,9 @@ use std::{
 use similar::algorithms::{Capture, Compact, Replace, histogram};
 
 use crate::{
-    document::{Document, document_limit, read_limited, reserved_windows_name},
+    document::{
+        Document, document_limit, read_limited, unsafe_windows_path, validates_new_text_format,
+    },
     rich_edit::wide,
 };
 use windows_sys::Win32::Storage::FileSystem::{
@@ -121,40 +123,135 @@ fn restore_endings(original: &str, edited: &str) -> String {
     output
 }
 
+fn encode_utf16(source: &str, little_endian: bool) -> Vec<u8> {
+    let (bom, low_byte) = if little_endian {
+        ([0xff, 0xfe], 0)
+    } else {
+        ([0xfe, 0xff], 1)
+    };
+    if source.is_ascii() {
+        let mut bytes = vec![0; 2 + source.len() * 2];
+        bytes[..2].copy_from_slice(&bom);
+        for (pair, &byte) in bytes[2..]
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .zip(source.as_bytes())
+        {
+            pair[low_byte] = byte;
+        }
+        return bytes;
+    }
+
+    // One output buffer, no intermediate UTF-16 allocation or per-byte
+    // flattening iterator. UTF-16 can need up to twice the UTF-8 byte length.
+    let mut bytes = Vec::with_capacity(2 + source.len());
+    bytes.extend_from_slice(&bom);
+    for unit in source.encode_utf16() {
+        bytes.extend_from_slice(&if little_endian {
+            unit.to_le_bytes()
+        } else {
+            unit.to_be_bytes()
+        });
+    }
+    bytes
+}
+
 fn encode<'a>(source: &'a str, encoding: &str) -> Cow<'a, [u8]> {
     match encoding {
-        "UTF-16 LE" => Cow::Owned(
-            [0xff, 0xfe]
-                .into_iter()
-                .chain(source.encode_utf16().flat_map(u16::to_le_bytes))
-                .collect(),
-        ),
-        "UTF-16 BE" => Cow::Owned(
-            [0xfe, 0xff]
-                .into_iter()
-                .chain(source.encode_utf16().flat_map(u16::to_be_bytes))
-                .collect(),
-        ),
-        "UTF-8 BOM" => Cow::Owned(
-            [0xef, 0xbb, 0xbf]
-                .into_iter()
-                .chain(source.bytes())
-                .collect(),
-        ),
+        "UTF-16 LE" => Cow::Owned(encode_utf16(source, true)),
+        "UTF-16 BE" => Cow::Owned(encode_utf16(source, false)),
+        "UTF-8 BOM" => {
+            let mut bytes = Vec::with_capacity(3 + source.len());
+            bytes.extend_from_slice(&[0xef, 0xbb, 0xbf]);
+            bytes.extend_from_slice(source.as_bytes());
+            Cow::Owned(bytes)
+        }
         _ => Cow::Borrowed(source.as_bytes()),
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SaveEncoding {
+    Utf8,
+    Utf8Bom,
+    Utf16Le,
+    Utf16Be,
+}
+
+impl SaveEncoding {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Utf8 => "UTF-8",
+            Self::Utf8Bom => "UTF-8 BOM",
+            Self::Utf16Le => "UTF-16 LE",
+            Self::Utf16Be => "UTF-16 BE",
+        }
+    }
+}
+
 pub fn save(document: &Document, path: &Path, text: &str) -> Result<Document, String> {
+    save_in_encoding(document, path, text, document.encoding)
+}
+
+pub fn save_with_encoding(
+    document: &Document,
+    path: &Path,
+    text: &str,
+    encoding: SaveEncoding,
+) -> Result<Document, String> {
+    save_in_encoding(document, path, text, encoding.label())
+}
+
+fn save_in_encoding(
+    document: &Document,
+    path: &Path,
+    text: &str,
+    encoding: &'static str,
+) -> Result<Document, String> {
+    if unsafe_windows_path(path) {
+        return Err("Choose a regular filename instead of a Windows device name.".into());
+    }
     let original = encode(&document.source, document.encoding);
-    write(document, path, text, Some(original.as_ref()))
+    write(
+        document,
+        path,
+        text,
+        Some(original.as_ref()),
+        true,
+        encoding,
+    )
 }
 
 pub fn save_as(document: &Document, path: &Path, text: &str) -> Result<Document, String> {
-    if path
-        .file_name()
-        .is_some_and(|name| reserved_windows_name(&name.to_string_lossy()))
+    save_as_in_encoding(document, path, text, document.encoding)
+}
+
+pub fn save_as_with_encoding(
+    document: &Document,
+    path: &Path,
+    text: &str,
+    encoding: SaveEncoding,
+) -> Result<Document, String> {
+    // A selected spelling or alias of the source must use the document's
+    // opening snapshot, never a fresh snapshot of externally changed data.
+    if document
+        .path
+        .as_deref()
+        .is_some_and(|old| crate::same_file(old, path))
     {
+        return save_with_encoding(document, path, text, encoding);
+    }
+    save_as_in_encoding(document, path, text, encoding.label())
+}
+
+fn save_as_in_encoding(
+    document: &Document,
+    path: &Path,
+    text: &str,
+    encoding: &'static str,
+) -> Result<Document, String> {
+    if unsafe_windows_path(path) {
         return Err("Choose a regular filename instead of a Windows device name.".into());
     }
     let limit = document_limit(path);
@@ -168,7 +265,7 @@ pub fn save_as(document: &Document, path: &Path, text: &str) -> Result<Document,
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => return Err(error.to_string()),
     };
-    write(document, path, text, original.as_deref())
+    write(document, path, text, original.as_deref(), false, encoding)
 }
 
 pub(crate) fn file_information(file: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
@@ -204,14 +301,32 @@ fn write(
     path: &Path,
     text: &str,
     original: Option<&[u8]>,
+    from_open_document: bool,
+    encoding: &'static str,
 ) -> Result<Document, String> {
     let source = match document.line_endings {
-        "Mixed" => restore_endings(&document.source, text),
-        "LF" => text.to_owned(),
-        "CR" => text.replace('\n', "\r"),
-        _ => text.replace('\n', "\r\n"),
+        "Mixed" if matches_normalized(&document.source, text) => {
+            Cow::Borrowed(document.source.as_str())
+        }
+        "Mixed" => Cow::Owned(restore_endings(&document.source, text)),
+        "LF" => Cow::Borrowed(text),
+        "CR" => Cow::Owned(text.replace('\n', "\r")),
+        _ => Cow::Owned(text.replace('\n', "\r\n")),
     };
-    let bytes = encode(&source, document.encoding);
+    if !validates_new_text_format(path, &source) {
+        return Err("The edited text contains binary control characters.".into());
+    }
+    let bytes = if let Some(original) = original.filter(|_| {
+        from_open_document
+            && encoding == document.encoding
+            && matches!(document.encoding, "UTF-16 LE" | "UTF-16 BE" | "UTF-8 BOM")
+            && (std::ptr::eq(document.source.as_str(), source.as_ref())
+                || document.source.as_bytes() == source.as_bytes())
+    }) {
+        Cow::Borrowed(original)
+    } else {
+        encode(&source, encoding)
+    };
     let limit = document_limit(path);
     if bytes.len() as u64 > limit {
         return Err(format!(
@@ -236,7 +351,7 @@ fn write(
         if info.nNumberOfLinks > 1 {
             transaction::save_linked(handle, info, &target, original, &bytes)
                 .map_err(|error| format!("{error} Use Save As to save a separate copy."))?;
-            return Ok(document.at_path(source, path.to_owned()));
+            return Ok(document.at_path(source.into_owned(), path.to_owned(), encoding));
         }
         Some((handle, original))
     } else {
@@ -307,12 +422,53 @@ fn write(
         let _ = fs::remove_file(&temp);
         return Err(error.to_string());
     }
-    Ok(document.at_path(source, path.to_path_buf()))
+    Ok(document.at_path(source.into_owned(), path.to_path_buf(), encoding))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fast_encoding_is_byte_identical_to_reference() {
+        for source in [
+            "",
+            "ASCII only\n",
+            "текст 🦀\r\n𐀀",
+            "\0é",
+            &"long ascii line\r\n".repeat(10_000),
+        ] {
+            let expected_le: Vec<_> = [0xff, 0xfe]
+                .into_iter()
+                .chain(source.encode_utf16().flat_map(u16::to_le_bytes))
+                .collect();
+            let expected_be: Vec<_> = [0xfe, 0xff]
+                .into_iter()
+                .chain(source.encode_utf16().flat_map(u16::to_be_bytes))
+                .collect();
+            let expected_bom: Vec<_> = [0xef, 0xbb, 0xbf]
+                .into_iter()
+                .chain(source.bytes())
+                .collect();
+            assert_eq!(encode(source, "UTF-16 LE").as_ref(), expected_le);
+            assert_eq!(encode(source, "UTF-16 BE").as_ref(), expected_be);
+            assert_eq!(encode(source, "UTF-8 BOM").as_ref(), expected_bom);
+        }
+    }
+
+    #[test]
+    fn unchanged_mixed_newlines_match_full_diff() {
+        for original in [
+            "a\rb\r\nc\n",
+            "\r\n\r\n\n\r",
+            "🦀\n🦀\r🦀\r\nlast",
+            "same\rsame\nsame",
+        ] {
+            let text = normalized(original);
+            assert!(matches_normalized(original, &text));
+            assert_eq!(restore_endings(original, &text), original);
+        }
+    }
 
     #[test]
     fn save_preserves_utf16_bom_and_existing_mixed_line_endings() {
@@ -334,6 +490,112 @@ mod tests {
             "new\r\na\r\nb\nc\rd\r\neX"
         );
         assert_eq!(encode("Ж", "UTF-16 BE").as_ref(), [0xfe, 0xff, 0x04, 0x16]);
+    }
+
+    #[test]
+    fn new_plain_formats_roundtrip_and_preserve_name() {
+        let root = std::env::temp_dir().join(format!(
+            "sketio-formats-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&root).unwrap();
+        struct Temp(std::path::PathBuf);
+        impl Drop for Temp {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let root = Temp(root);
+        let source = Document::from_source("тест\r\n🦀\r\n".into(), None);
+        for name in [
+            "README",
+            ".gitignore",
+            "Audit.LOG",
+            "a.ini",
+            "build.cfg",
+            "schema.json",
+        ] {
+            let path = root.0.join(name);
+            let saved = save_as(&source, &path, "тест\n🦀\n").unwrap();
+            assert_eq!(saved.path.as_ref(), Some(&path));
+            assert_eq!(saved.source, source.source);
+            assert_eq!(Document::open(&path).unwrap().source, source.source);
+        }
+        let path = root.0.join("binary.log");
+        fs::write(&path, "binary\x03").unwrap();
+        assert!(Document::open(&path).err().unwrap().contains("binary"));
+        let bad = root.0.join("controls.cfg");
+        assert!(save_as(&source, &bad, "binary\x03").is_err());
+        assert!(!bad.exists());
+    }
+
+    #[test]
+    fn explicit_encoding_preserves_bom_endings_and_stale_guard() {
+        let root = std::env::temp_dir().join(format!(
+            "sketio-encoding-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&root).unwrap();
+        struct Temp(std::path::PathBuf);
+        impl Drop for Temp {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let root = Temp(root);
+        let source = "a\r\n🦀\r\n";
+        let document = Document::from_source(source.into(), None);
+        let normalized = normalized(source);
+        for (i, encoding, expected) in [
+            (
+                0,
+                SaveEncoding::Utf8,
+                b"a\r\n\xf0\x9f\xa6\x80\r\n".as_slice(),
+            ),
+            (
+                1,
+                SaveEncoding::Utf8Bom,
+                b"\xef\xbb\xbfa\r\n\xf0\x9f\xa6\x80\r\n".as_slice(),
+            ),
+            (
+                2,
+                SaveEncoding::Utf16Le,
+                b"\xff\xfea\0\r\0\n\0\x3e\xd8\x80\xdd\r\0\n\0".as_slice(),
+            ),
+            (
+                3,
+                SaveEncoding::Utf16Be,
+                b"\xfe\xff\0a\0\r\0\n\xd8\x3e\xdd\x80\0\r\0\n".as_slice(),
+            ),
+        ] {
+            let path = root.0.join(format!("text-{i}.txt"));
+            let saved = save_as_with_encoding(&document, &path, &normalized, encoding).unwrap();
+            assert_eq!(saved.encoding, encoding.label());
+            assert_eq!(fs::read(&path).unwrap(), expected);
+            let opened = Document::open(&path).unwrap();
+            assert_eq!(opened.source, source);
+            assert_eq!(opened.encoding, encoding.label());
+        }
+        let path = root.0.join("existing.txt");
+        fs::write(&path, b"original").unwrap();
+        let original = Document::open(&path).unwrap();
+        let converted =
+            save_with_encoding(&original, &path, "original", SaveEncoding::Utf16Be).unwrap();
+        assert_eq!(converted.encoding, "UTF-16 BE");
+        assert_eq!(Document::open(&path).unwrap().source, "original");
+        fs::write(&path, b"external").unwrap();
+        assert!(
+            save_as_with_encoding(&original, &path, "my edits", SaveEncoding::Utf16Le).is_err()
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"external");
     }
 
     #[test]

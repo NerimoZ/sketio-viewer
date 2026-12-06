@@ -44,7 +44,7 @@ impl Document {
 
     pub fn absolute_path(path: &Path) -> Result<PathBuf, String> {
         if !is_supported(path) {
-            return Err("Choose a Markdown or plain text file (.md, .markdown, .txt).".into());
+            return Err("Choose a text file (.txt, .md, .markdown, .log, .ini, .cfg, .json, or no extension).".into());
         }
         std::path::absolute(path).map_err(|error| error.to_string())
     }
@@ -54,7 +54,7 @@ impl Document {
         let bytes = read_limited(&path, document_limit(&path))
             .map_err(|error| format!("Could not read the document. {error}"))?;
         let (content, encoding, stats) = decode_and_scan(bytes)?;
-        if stats.has_nul {
+        if stats.has_nul || !validates_new_text_format(&path, &content) {
             return Err("This file contains binary data.".into());
         }
         Ok(Self::with_stats(content, Some(path), encoding, stats))
@@ -107,9 +107,9 @@ impl Document {
         self.path.is_some() || self.untitled.is_some()
     }
 
-    pub fn at_path(&self, source: String, path: PathBuf) -> Self {
+    pub fn at_path(&self, source: String, path: PathBuf, encoding: &'static str) -> Self {
         let mut document = Self::from_source(source, Some(path));
-        document.encoding = self.encoding;
+        document.encoding = encoding;
         document
     }
 }
@@ -390,11 +390,68 @@ pub fn is_markdown(path: &Path) -> bool {
         })
 }
 
-pub fn is_supported(path: &Path) -> bool {
+fn is_editor_extension(path: &Path) -> bool {
     is_markdown(path)
         || path
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("txt"))
+}
+
+pub fn is_supported(path: &Path) -> bool {
+    path.file_name().is_some()
+        && !unsafe_windows_path(path)
+        && (is_editor_extension(path)
+            || path.extension().is_none_or(|ext| {
+                ["log", "ini", "cfg", "json"]
+                    .iter()
+                    .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+            }))
+}
+
+pub(crate) fn validates_new_text_format(path: &Path, text: &str) -> bool {
+    is_editor_extension(path) || !has_binary_controls(text)
+}
+
+fn has_binary_controls(text: &str) -> bool {
+    let bad = |b| matches!(b, 0..=8 | 11 | 14..=31 | 127);
+    let bytes = text.as_bytes();
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::*;
+        let (blocks, tail) = bytes.as_chunks::<16>();
+        // SAFETY: SSE2 is always available on x86-64, and each load reads
+        // exactly one complete block. Non-ASCII UTF-8 bytes compare as negative.
+        unsafe {
+            let mask = _mm_set1_epi8(32);
+            for b in blocks {
+                let v = _mm_loadu_si128(b.as_ptr().cast());
+                let c0 = _mm_and_si128(
+                    _mm_cmpgt_epi8(mask, v),
+                    _mm_cmpgt_epi8(v, _mm_set1_epi8(-1)),
+                );
+                let allowed = _mm_or_si128(
+                    _mm_or_si128(
+                        _mm_cmpeq_epi8(v, _mm_set1_epi8(9)),
+                        _mm_cmpeq_epi8(v, _mm_set1_epi8(10)),
+                    ),
+                    _mm_or_si128(
+                        _mm_cmpeq_epi8(v, _mm_set1_epi8(12)),
+                        _mm_cmpeq_epi8(v, _mm_set1_epi8(13)),
+                    ),
+                );
+                let invalid = _mm_or_si128(
+                    _mm_andnot_si128(allowed, c0),
+                    _mm_cmpeq_epi8(v, _mm_set1_epi8(127)),
+                );
+                if _mm_movemask_epi8(invalid) != 0 {
+                    return true;
+                }
+            }
+        }
+        tail.iter().copied().any(bad)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    bytes.iter().copied().any(bad)
 }
 
 pub fn relative_path(parent: &Path, url: &str) -> Option<PathBuf> {
@@ -429,18 +486,25 @@ pub fn reserved_windows_name(name: &str) -> bool {
         })
 }
 
-pub(crate) fn read_limited(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+pub(crate) fn unsafe_windows_path(path: &Path) -> bool {
     use std::path::{Component, Prefix};
-
-    let device = path.components().any(|part| match part {
-        Component::Normal(name) => reserved_windows_name(&name.to_string_lossy()),
+    path.components().any(|part| match part {
+        Component::Normal(name) => {
+            let name = name.to_string_lossy();
+            reserved_windows_name(&name) || name.contains(':') || name.ends_with(['.', ' '])
+        }
         Component::Prefix(prefix) => {
             matches!(prefix.kind(), Prefix::DeviceNS(_) | Prefix::Verbatim(_))
         }
         _ => false,
-    });
-    if device {
-        return Err(io::Error::other("Windows device names cannot be opened."));
+    })
+}
+
+pub(crate) fn read_limited(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    if unsafe_windows_path(path) {
+        return Err(io::Error::other(
+            "Windows device names and unsafe paths cannot be opened.",
+        ));
     }
     let file = File::open(path)?;
     let metadata = file.metadata()?;
@@ -753,6 +817,58 @@ Press <kbd>Ctrl</kbd>.
         assert!(!document.html.contains("https://"));
         assert!(!document.html.contains("<svg"));
         assert!(!document.html.contains("<iframe"));
+    }
+
+    #[test]
+    fn known_text_formats_and_extensionless_names_are_plain_text() {
+        for name in [
+            "game.LOG",
+            "a.InI",
+            "app.cfg",
+            "schema.json",
+            "README",
+            ".gitignore",
+            "новый файл",
+        ] {
+            let path = Path::new(name);
+            assert!(is_supported(path), "{name}");
+            assert!(!is_markdown(path));
+            assert_eq!(document_limit(path), DOCUMENT_LIMIT);
+            assert_eq!(
+                Document::absolute_path(path).unwrap().file_name(),
+                path.file_name()
+            );
+        }
+        for name in [
+            "file.exe",
+            "data.zip",
+            "test.bin",
+            "CON",
+            "C:\\path\\log.txt:stream",
+            "log.",
+            "file.log ",
+            "..",
+        ] {
+            assert!(!is_supported(Path::new(name)), "{name}");
+        }
+    }
+
+    #[test]
+    fn control_checks_cover_all_vector_positions() {
+        for b in 0u8..=127 {
+            for at in 0..34 {
+                let mut sample = vec![b'a'; 37];
+                sample[at] = b;
+                let sample = std::str::from_utf8(&sample).unwrap();
+                assert_eq!(
+                    has_binary_controls(sample),
+                    matches!(b, 0..=8 | 11 | 14..=31 | 127),
+                    "control {b} at {at}"
+                );
+            }
+        }
+        assert!(!has_binary_controls("текст\r\n\t🦀 café"));
+        assert!(!validates_new_text_format(Path::new("log"), "bad\x03"));
     }
 
     #[test]
