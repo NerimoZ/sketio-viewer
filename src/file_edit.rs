@@ -13,7 +13,7 @@ use std::{
 use similar::algorithms::{Capture, Compact, Replace, histogram};
 
 use crate::{
-    document::{Document, reserved_windows_name},
+    document::{Document, document_limit, read_limited, reserved_windows_name},
     rich_edit::wide,
 };
 use windows_sys::Win32::Storage::FileSystem::{
@@ -157,9 +157,10 @@ pub fn save_as(document: &Document, path: &Path, text: &str) -> Result<Document,
     {
         return Err("Choose a regular filename instead of a Windows device name.".into());
     }
+    let limit = document_limit(path);
     let original = match fs::metadata(path) {
-        Ok(meta) if meta.is_file() && meta.len() <= crate::document::DOCUMENT_LIMIT => {
-            Some(fs::read(path).map_err(|error| error.to_string())?)
+        Ok(meta) if meta.is_file() && meta.len() <= limit => {
+            Some(read_limited(path, limit).map_err(|error| error.to_string())?)
         }
         Ok(_) => {
             return Err("Choose a regular destination file within the document size limit.".into());
@@ -211,8 +212,12 @@ fn write(
         _ => text.replace('\n', "\r\n"),
     };
     let bytes = encode(&source, document.encoding);
-    if bytes.len() as u64 > crate::document::DOCUMENT_LIMIT {
-        return Err("The edited file exceeds the 16 MiB document limit.".into());
+    let limit = document_limit(path);
+    if bytes.len() as u64 > limit {
+        return Err(format!(
+            "The edited file exceeds the {} MiB document limit.",
+            limit / (1024 * 1024)
+        ));
     }
     // Follow an existing symbolic link and replace the target beside its data.
     let target = if original.is_some() {
@@ -329,6 +334,33 @@ mod tests {
             "new\r\na\r\nb\nc\rd\r\neX"
         );
         assert_eq!(encode("Ж", "UTF-16 BE").as_ref(), [0xfe, 0xff, 0x04, 0x16]);
+    }
+
+    #[test]
+    fn large_plain_text_can_save_but_markdown_checks_encoded_bytes() {
+        let directory = std::env::temp_dir().join(format!(
+            "sketio-large-save-{}",
+            crate::session::new_tab_id()
+        ));
+        fs::create_dir(&directory).unwrap();
+        let plain = directory.join("large.txt");
+        let markdown = directory.join("protected.md");
+        fs::write(&markdown, b"keep this").unwrap();
+
+        let mut document = Document::untitled(false);
+        document.encoding = "UTF-16 LE";
+        let text = "a".repeat(8 * 1024 * 1024);
+        let error = save_as(&document, &markdown, &text).err().unwrap();
+        assert!(error.contains("16 MiB"), "{error}");
+        assert_eq!(fs::read(&markdown).unwrap(), b"keep this");
+
+        let saved = save_as(&document, &plain, &text).unwrap();
+        assert_eq!(saved.encoding, "UTF-16 LE");
+        assert_eq!(fs::metadata(&plain).unwrap().len(), 16 * 1024 * 1024 + 2);
+        let reopened = Document::open(&plain).unwrap();
+        assert_eq!(reopened.encoding, saved.encoding);
+        assert!(reopened.source == text);
+        fs::remove_dir_all(directory).unwrap();
     }
 
     fn volume_capabilities(path: &Path) -> (String, u32) {

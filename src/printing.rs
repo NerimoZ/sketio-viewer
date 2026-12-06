@@ -140,7 +140,7 @@ impl PageSetup {
                 rich_edit::show(reader, &rendered.rtf, white.paper, [])
                     .map_err(|error| error.to_string())?;
             } else {
-                rich_edit::new_text(reader, source, white);
+                rich_edit::new_text(reader, source, white, crate::document::DOCUMENT_LIMIT);
             }
             paginated_print(
                 reader,

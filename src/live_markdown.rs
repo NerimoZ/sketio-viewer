@@ -73,6 +73,10 @@ pub fn lines(source: &str) -> Vec<Line> {
     let mut numbering = Vec::<Option<u64>>::new();
     let mut alignments = Vec::new();
     let mut row: Option<usize> = None;
+    // A table's cell offsets are emitted in source order. Carry both the
+    // byte cursor and the UTF-16 column so wide rows don't rescan their
+    // complete prefix twice for every cell.
+    let mut cell_cursor = (0usize, 0i32);
     let mut cell: Option<Cell> = None;
     let mut add = |range: Range<usize>, style: Style| {
         if !range.is_empty() {
@@ -112,6 +116,7 @@ pub fn lines(source: &str) -> Vec<Line> {
                     .unwrap_or_default();
                 add(start_of_line..start_of_line + line.len(), hidden);
                 row = Some(start_of_line);
+                cell_cursor = (start_of_line, 0);
                 if header && let Some(next) = source.get(start_of_line + line.len() + 1..) {
                     let separator = next.split('\n').next().unwrap_or_default();
                     let at = start_of_line + line.len() + 1;
@@ -121,17 +126,25 @@ pub fn lines(source: &str) -> Vec<Line> {
             }
             Event::End(TagEnd::TableHead | TagEnd::TableRow) => row = None,
             Event::Start(Tag::TableCell) => {
-                let start_of_line = line_start(range.start);
                 if let Some(table) = row
                     .and_then(|r| blocks.get(&r))
                     .and_then(|b| b.table.as_ref())
                 {
                     let spaces = token.len() - token.trim_start_matches([' ', '\t']).len();
+                    let at = range.start + spaces;
+                    if at < cell_cursor.0 {
+                        cell_cursor = (line_start(at), 0);
+                    }
+                    let delta = &source[cell_cursor.0..at];
+                    let column = if let Some((_, tail)) = delta.rsplit_once('\n') {
+                        utf16_len(tail)
+                    } else {
+                        cell_cursor.1 + utf16_len(delta)
+                    };
+                    cell_cursor = (at, column);
                     cell = Some(Cell {
                         text: String::new(),
-                        source: source[start_of_line..range.start + spaces]
-                            .encode_utf16()
-                            .count() as i32,
+                        source: column,
                         align: alignments
                             .get(table.cells.len())
                             .copied()
@@ -541,6 +554,23 @@ mod tests {
                 String::from_utf16_lossy(&units[range.start as usize..range.end as usize]),
                 "🦀"
             );
+        }
+    }
+
+    #[test]
+    fn wide_table_preserves_every_utf16_cell_offset() {
+        let values: Vec<_> = (0..512).map(|n| format!("  金額🦀 {n} \\| ₽")).collect();
+        let header = format!("|{}|", vec![" n "; values.len()].join("|"));
+        let rule = format!("|{}|", vec!["---"; values.len()].join("|"));
+        let body = format!("|{}|", values.join("|"));
+        let source = format!("{header}\n{rule}\n{body}\n");
+        let document = lines(&source);
+        let cells = &document[2].block.table.as_ref().unwrap().cells;
+        assert_eq!(cells.len(), values.len());
+        let mut start = 1;
+        for (cell, raw) in cells.iter().zip(values) {
+            assert_eq!(cell.source, start + 2);
+            start += raw.encode_utf16().count() as i32 + 1;
         }
     }
 

@@ -89,6 +89,8 @@ Launch the viewer or pass a Markdown or TXT file on the command line.
 | Alt+Left | Return to the previous document |
 | Ctrl+Shift+L | Switch light and dark |
 
+TXT files up to 64 MiB and Markdown files up to 16 MiB are supported. Files must use UTF-8 (with or without a BOM) or BOM-marked UTF-16.
+
 The viewer restores your tabs at launch and reads background documents when you first select them.
 
 Drop a Markdown or TXT file into the window to open it. TXT files always display as plain text. In Markdown files, the line with the caret shows the original markup while headings, wrapping tables, nested lists, task checkboxes, quotes, and inline styles stay formatted on surrounding lines. Use the **Markdown on/off** button in the status bar or **View → Markdown formatting** to switch between live formatting and plain source.

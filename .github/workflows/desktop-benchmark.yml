@@ -1,0 +1,47 @@
+name: Windows desktop benchmark
+
+# Synthetic fixture comparison on the explicitly selected test branch.
+on:
+  push:
+    branches: [test02]
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: candidate
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 110bfda30f7342a794d708035c08256349a1006b
+          path: baseline
+          persist-credentials: false
+      - name: Build both revisions with the same Windows MSVC toolchain
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal
+          cargo +stable build --manifest-path baseline/Cargo.toml --release --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +stable build --manifest-path candidate/Cargo.toml --release --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Compare native Windows startup and full-document read/edit/save
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & ./candidate/tools/bench/run-native.ps1 -Baseline baseline/target/release/SketioViewer.exe -Candidate candidate/target/release/SketioViewer.exe -OutDir (Join-Path $env:RUNNER_TEMP 'sketio-bench') -Runs 7 -Extended
+      - name: Upload measurements only
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: desktop-benchmark
+          path: |
+            ${{ runner.temp }}/sketio-bench/samples.csv
+            ${{ runner.temp }}/sketio-bench/summary.json
+          if-no-files-found: warn

@@ -37,6 +37,7 @@ const EM_SETEVENTMASK: u32 = WM_USER + 69;
 const EM_STREAMIN: u32 = WM_USER + 73;
 const EM_GETSCROLLPOS: u32 = WM_USER + 221;
 const EM_SETSCROLLPOS: u32 = WM_USER + 222;
+const EM_GETZOOM: u32 = WM_USER + 224;
 const EM_SETZOOM: u32 = WM_USER + 225;
 const EM_GETTEXTLENGTHEX: u32 = WM_USER + 95;
 const EM_POSFROMCHAR: u32 = 0x00d6;
@@ -108,26 +109,30 @@ pub fn set_palette(control: HWND, palette: Palette) {
     format(control, Style::default(), palette, 0);
 }
 
-pub fn new_text(control: HWND, source: &str, palette: Palette) {
+pub fn new_text(control: HWND, source: &str, palette: Palette, limit: u64) {
     unsafe {
         SendMessageW(control, EM_SETEVENTMASK, 0, 0);
         SendMessageW(control, WM_SETTEXT, 0, wide("").as_ptr() as LPARAM);
         set_palette(control, palette);
-        SendMessageW(
-            control,
-            WM_USER + 53,
-            0,
-            crate::document::DOCUMENT_LIMIT as LPARAM,
-        );
+        SendMessageW(control, WM_USER + 53, 0, limit as LPARAM);
     }
-    // Large files avoid both a whole UTF-16 buffer here and RichEdit's WM_SETTEXT copy.
+    // SF_TEXT is literal: no RTF escaping, style runs or interpreted control
+    // words. Keep the RTF importer for characters which need our reversible
+    // RichEdit projection, including a literal leading BOM.
     let editable = !is_read_only(control);
     let streamed = (source.len() >= STREAM_TEXT_THRESHOLD
         || (editable && source.contains('\u{2029}')))
-        && (stream_plain_rtf(control, source, palette)
-            || (!source.starts_with('\u{feff}')
-                && !crate::editor_text::needs_encoding(source)
-                && stream_in(control, source, SF_TEXT_UTF8).is_ok()));
+        && if can_stream_plain(source) {
+            stream_in(control, source, SF_TEXT_UTF8).is_ok()
+                || stream_plain_rtf(control, source, palette)
+        } else {
+            // Keep the original fallback order for unusual text; in particular
+            // the native RTF importer rejects some read-only controls.
+            stream_plain_rtf(control, source, palette)
+                || (!source.starts_with('\u{feff}')
+                    && !crate::editor_text::needs_encoding(source)
+                    && stream_in(control, source, SF_TEXT_UTF8).is_ok())
+        };
     if !streamed {
         let source = crate::file_edit::normalized(source);
         let mut units = wide(&*source);
@@ -153,7 +158,7 @@ pub fn new_styled_text(control: HWND, rtf: &str, palette: Palette) -> std::io::R
             control,
             WM_USER + 53,
             0,
-            crate::document::DOCUMENT_LIMIT as LPARAM,
+            crate::document::MARKDOWN_DOCUMENT_LIMIT as LPARAM,
         );
     }
     let result = stream_in(control, rtf, SF_RTF);
@@ -656,7 +661,25 @@ fn unicode_count(control: HWND, range: CharRange) -> usize {
 }
 
 pub fn zoom(control: HWND, percent: u32) -> bool {
-    unsafe { SendMessageW(control, EM_SETZOOM, percent as WPARAM, 100) != 0 }
+    // EM_SETZOOM can force the control to reflow the complete document, even
+    // though a fresh control already has the requested default scale.
+    let mut numerator = 0u32;
+    let mut denominator = 0u32;
+    unsafe {
+        if SendMessageW(
+            control,
+            EM_GETZOOM,
+            ptr::from_mut(&mut numerator) as WPARAM,
+            ptr::from_mut(&mut denominator) as LPARAM,
+        ) != 0
+            && ((numerator == 0 && denominator == 0 && percent == 100)
+                || (denominator != 0
+                    && u64::from(numerator) * 100 == u64::from(denominator) * u64::from(percent)))
+        {
+            return true;
+        }
+        SendMessageW(control, EM_SETZOOM, percent as WPARAM, 100) != 0
+    }
 }
 
 pub fn char_at(control: HWND, point: POINT) -> Option<i32> {
@@ -852,6 +875,45 @@ fn stream_in(control: HWND, source: &str, flags: WPARAM) -> std::io::Result<()> 
     Ok(())
 }
 
+fn can_stream_plain(source: &str) -> bool {
+    // Only these leading bytes can start one of the special code points.
+    // Since source is valid UTF-8, continuation bytes never start a character.
+    // Ordinary ASCII, Cyrillic, CJK and emoji need no scalar decoding.
+    const CLASS: [u8; 256] = {
+        let mut table = [0; 256];
+        let mut i = 0;
+        while i < 32 {
+            if i != 9 && i != 10 && i != 13 {
+                table[i] = 1;
+            }
+            i += 1;
+        }
+        table[0x7f] = 1;
+        table[0xc2] = 2;
+        table[0xe2] = 2;
+        table[0xef] = 2;
+        table
+    };
+    if source.starts_with('\u{feff}') {
+        return false;
+    }
+    let bytes = source.as_bytes();
+    !bytes
+        .iter()
+        .enumerate()
+        .any(|(i, &b)| match CLASS[b as usize] {
+            0 => false,
+            1 => true,
+            _ => matches!(
+                &bytes[i..],
+                [0xc2, 0x80..=0x9f, ..] // C1 controls
+            | [0xe2, 0x80, 0xa8..=0xa9, ..] // U+2028/U+2029
+            | [0xef, 0xb7, 0x90..=0xaf, ..] // U+FDD0..FDEF
+            | [0xef, 0xbf, 0xb9..=0xbf, ..]
+            ), // U+FFF9..FFFF
+        })
+}
+
 fn stream_plain_rtf(control: HWND, source: &str, palette: Palette) -> bool {
     // Use the native text importer for unusual control characters.
     let editable = !is_read_only(control);
@@ -976,7 +1038,12 @@ mod tests {
         assert!(!control.is_null());
         read_only(control, false);
         let sample = "A\u{2028}B\u{2029}C\u{b}D\u{c}E\n";
-        new_text(control, sample, Palette::new(false));
+        new_text(
+            control,
+            sample,
+            Palette::new(false),
+            crate::document::DOCUMENT_LIMIT,
+        );
         assert_eq!(
             source(control),
             sample,
@@ -1037,7 +1104,12 @@ mod tests {
             source(control) == expected,
             "RTF stream changed the document text"
         );
-        new_text(control, &original, Palette::new(false));
+        new_text(
+            control,
+            &original,
+            Palette::new(false),
+            crate::document::DOCUMENT_LIMIT,
+        );
 
         let loaded = source(control);
         let mismatch = loaded
@@ -1057,6 +1129,164 @@ mod tests {
         assert!(source(control).starts_with("baa"));
         assert_ne!(rich_edit_test_undo(control), 0);
         assert!(source(control) == expected);
+        unsafe { DestroyWindow(control) };
+    }
+
+    #[test]
+    fn ordinary_large_plain_import_is_literal_complete_and_preserves_editor_state() {
+        let _ui = native_ui();
+        let control = unsafe {
+            CreateWindowExW(
+                0,
+                wide(CLASS).as_ptr(),
+                ptr::null(),
+                WS_POPUP | STYLE,
+                0,
+                0,
+                480,
+                320,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null(),
+            )
+        };
+        assert!(!control.is_null());
+        let original = format!(
+            "{{\\rtf1 literal}}\r\n{}🙂\r{}\nTAIL\r\n",
+            "x".repeat(4090),
+            "{\\b буквальный} Καλημέρα 世界 e\u{301} 🦀\t\r\n\rA\n".repeat(6000)
+        );
+        assert!(original.len() >= STREAM_TEXT_THRESHOLD && can_stream_plain(&original));
+        let expected = crate::file_edit::normalized(&original);
+        for locked in [true, false] {
+            read_only(control, locked);
+            let palette = Palette::new(true);
+            new_text(control, &original, palette, crate::document::DOCUMENT_LIMIT);
+            assert_eq!(is_read_only(control), locked);
+            assert_eq!(text_length(control), expected.encode_utf16().count());
+            assert!(source(control) == expected);
+            assert!(!has_history(control));
+            select(control, CharRange { start: 0, end: 1 }, false);
+            let mut appearance: CharFormat = unsafe { mem::zeroed() };
+            appearance.size = size_of::<CharFormat>() as u32;
+            unsafe {
+                SendMessageW(
+                    control,
+                    WM_USER + 58,
+                    SCF_SELECTION,
+                    ptr::from_mut(&mut appearance) as LPARAM,
+                );
+            }
+            assert_eq!(appearance.text_color, palette.ink);
+            if !locked {
+                replace(control, CharRange { start: 0, end: 1 }, &wide("A"));
+                assert_ne!(rich_edit_test_undo(control), 0);
+                assert!(source(control) == expected);
+            }
+        }
+        unsafe { DestroyWindow(control) };
+    }
+
+    #[test]
+    fn direct_plain_import_excludes_richedit_control_and_bom_cases() {
+        for unusual in [
+            "\u{feff}start",
+            "x\u{7}",
+            "\u{8}",
+            "\u{b}",
+            "\u{c}",
+            "\u{1a}",
+            "\u{85}",
+            "\u{2028}",
+            "\u{2029}",
+            "\u{fdd0}",
+            "\u{fdef}",
+            "\u{fff9}",
+            "\u{fffc}",
+            "\u{ffff}",
+        ] {
+            assert!(!can_stream_plain(unusual), "{unusual:?}");
+        }
+        assert!(can_stream_plain("{\\rtf1}\r\n\n\r\tΔ界\u{10000}"));
+    }
+
+    /// Run with --release --ignored --nocapture. This measures native import,
+    /// not filesystem I/O, process startup, first frame, or asynchronous work.
+    #[test]
+    #[ignore = "explicit native RichEdit import comparison"]
+    fn compare_native_plain_import_with_rtf() {
+        let _ui = native_ui();
+        let palette = Palette::new(false);
+        let control = unsafe {
+            CreateWindowExW(
+                0,
+                wide(CLASS).as_ptr(),
+                ptr::null(),
+                WS_POPUP | STYLE,
+                0,
+                0,
+                640,
+                380,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null(),
+            )
+        };
+        assert!(!control.is_null());
+        read_only(control, false);
+        for (label, line) in [
+            (
+                "ascii",
+                "An ordinary log line with a path C:\\users\\me and {braces}.\r\n",
+            ),
+            (
+                "unicode",
+                "Русский текст, 中文, 🦀, e\u{301} and literal {\\rtf1}.\r\n",
+            ),
+        ] {
+            for size in [256 * 1024, 4 * 1024 * 1024, 16 * 1024 * 1024] {
+                let text = line.repeat(size / line.len());
+                let expected = crate::file_edit::normalized(&text);
+                let mut times = [Vec::new(), Vec::new()];
+                for round in 0..4 {
+                    for path in [round % 2, 1 - round % 2] {
+                        unsafe {
+                            SendMessageW(control, WM_SETTEXT, 0, wide("").as_ptr() as LPARAM);
+                            SendMessageW(
+                                control,
+                                WM_USER + 53,
+                                0,
+                                crate::document::DOCUMENT_LIMIT as LPARAM,
+                            );
+                        }
+                        set_palette(control, palette);
+                        let started = std::time::Instant::now();
+                        if path == 0 {
+                            assert!(stream_plain_rtf(control, &text, palette));
+                        } else {
+                            assert!(can_stream_plain(&text));
+                            stream_in(control, &text, SF_TEXT_UTF8).unwrap();
+                        }
+                        let ms = started.elapsed().as_secs_f64() * 1000.0;
+                        assert!(source(control) == expected);
+                        if round != 0 {
+                            times[path].push(ms);
+                        }
+                    }
+                }
+                for samples in &mut times {
+                    samples.sort_by(f64::total_cmp);
+                }
+                println!(
+                    "{label}: {} bytes, RTF {:.1} ms, plain {:.1} ms",
+                    text.len(),
+                    times[0][1],
+                    times[1][1]
+                );
+            }
+        }
         unsafe { DestroyWindow(control) };
     }
 
@@ -1085,7 +1315,12 @@ mod tests {
         };
         assert!(!control.is_null());
         let first = "word ".repeat(100);
-        new_text(control, &format!("{first}\r\n🦀Z\r\n"), Palette::new(false));
+        new_text(
+            control,
+            &format!("{first}\r\n🦀Z\r\n"),
+            Palette::new(false),
+            crate::document::DOCUMENT_LIMIT,
+        );
         let second = first.len() as i32 + 1;
         assert!(unsafe { SendMessageW(control, 0x00ba, 0, 0) } > 3); // wrapped display rows
         let measure = |start, end| {
@@ -1128,7 +1363,7 @@ mod tests {
         let view = render(&document, source, Theme::Dark, 5400);
         let palette = Palette::new(true);
         read_only(control, false);
-        new_text(control, source, palette);
+        new_text(control, source, palette, crate::document::DOCUMENT_LIMIT);
         let left_cell = source.find("A long").unwrap() as i32;
         set_paragraph(
             control,
@@ -1337,7 +1572,12 @@ mod tests {
         };
         assert!(!control.is_null());
         read_only(control, false);
-        new_text(control, "One\nTwo 🦀\n\n", Palette::new(false));
+        new_text(
+            control,
+            "One\nTwo 🦀\n\n",
+            Palette::new(false),
+            crate::document::DOCUMENT_LIMIT,
+        );
         replace(control, CharRange { start: 3, end: 3 }, &wide(" A"));
         replace(control, CharRange { start: 9, end: 9 }, &wide(" B"));
         restyle_rtf(
@@ -1384,7 +1624,12 @@ mod tests {
         assert!(!control.is_null());
         let palette = Palette::new(false);
         read_only(control, false);
-        new_text(control, "# 🦀\n\nSecond", palette);
+        new_text(
+            control,
+            "# 🦀\n\nSecond",
+            palette,
+            crate::document::DOCUMENT_LIMIT,
+        );
         let mut formatted = false;
         format_without_undo(control, || {
             formatted = true;

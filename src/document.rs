@@ -9,7 +9,20 @@ use html5gum::{DefaultEmitter, Token, Tokenizer};
 use percent_encoding::percent_decode_str;
 use pulldown_cmark::{CowStr, Event, Options, Parser, Tag, html};
 
-pub const DOCUMENT_LIMIT: u64 = 16 * 1024 * 1024;
+mod text_stats;
+use text_stats::TextStats;
+
+pub const DOCUMENT_LIMIT: u64 = 64 * 1024 * 1024;
+pub(crate) const MARKDOWN_DOCUMENT_LIMIT: u64 = 16 * 1024 * 1024;
+
+pub fn document_limit(path: &Path) -> u64 {
+    if is_markdown(path) {
+        MARKDOWN_DOCUMENT_LIMIT
+    } else {
+        DOCUMENT_LIMIT
+    }
+}
+
 const IMAGE_LIMIT: u64 = 32 * 1024 * 1024;
 const WELCOME: &str = include_str!("../ui/welcome.md");
 
@@ -38,29 +51,35 @@ impl Document {
 
     pub fn open(path: &Path) -> Result<Self, String> {
         let path = Self::absolute_path(path)?;
-        let bytes = read_limited(&path, DOCUMENT_LIMIT)
+        let bytes = read_limited(&path, document_limit(&path))
             .map_err(|error| format!("Could not read the document. {error}"))?;
-        let (content, encoding) = decode(bytes)?;
-        if content.contains('\0') {
+        let (content, encoding, stats) = decode_and_scan(bytes)?;
+        if stats.has_nul {
             return Err("This file contains binary data.".into());
         }
-        let mut document = Self::from_source(content, Some(path));
-        document.encoding = encoding;
-        Ok(document)
+        Ok(Self::with_stats(content, Some(path), encoding, stats))
     }
 
     pub fn from_source(source: String, path: Option<PathBuf>) -> Self {
-        let char_count = source.chars().count();
-        let (line_endings, crlf) = line_endings(&source);
+        let stats = text_stats::scan(source.as_bytes());
+        Self::with_stats(source, path, "UTF-8", stats)
+    }
+
+    fn with_stats(
+        source: String,
+        path: Option<PathBuf>,
+        encoding: &'static str,
+        stats: TextStats,
+    ) -> Self {
         Self {
             title: path
                 .as_deref()
                 .and_then(Path::file_name)
                 .map_or_else(|| "Start here".into(), |name| name.to_string_lossy().into()),
-            char_count,
-            editor_char_count: char_count - crlf,
-            line_endings,
-            encoding: "UTF-8",
+            char_count: stats.chars,
+            editor_char_count: stats.chars - stats.crlf,
+            line_endings: stats.endings(),
+            encoding,
             path,
             untitled: None,
             source,
@@ -410,7 +429,7 @@ pub fn reserved_windows_name(name: &str) -> bool {
         })
 }
 
-fn read_limited(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+pub(crate) fn read_limited(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
     use std::path::{Component, Prefix};
 
     let device = path.components().any(|part| match part {
@@ -443,35 +462,58 @@ fn read_limited(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn line_endings(source: &str) -> (&'static str, usize) {
-    let bytes = source.as_bytes();
-    let mut crlf = 0;
-    let mut cr = false;
-    for (index, _) in source.match_indices('\r') {
-        if bytes.get(index + 1) == Some(&b'\n') {
-            crlf += 1;
-        } else {
-            cr = true;
-        }
+/// Fast, bounded conversion for ASCII-only UTF-16 logs. Before packing the
+/// low byte of each word, prove that all discarded bytes and high bits are zero.
+fn ascii_utf16(body: &[u8], little: bool) -> Option<String> {
+    if body.len() < 256 {
+        return None;
     }
-    let lf = if cr && crlf != 0 {
-        return ("Mixed", crlf);
-    } else if crlf == 0 {
-        source.contains('\n')
+    let mask = if little {
+        0xff80_ff80_ff80_ff80
     } else {
-        source.matches('\n').count() != crlf
+        0x80ff_80ff_80ff_80ff
     };
-    let ending = match (crlf != 0, lf, cr) {
-        (true, false, false) => "CRLF",
-        (false, true, false) => "LF",
-        (false, false, true) => "CR",
-        (false, false, false) => "",
-        _ => "Mixed",
+    let (words, rest) = body.as_chunks::<8>();
+    if words.iter().any(|w| u64::from_le_bytes(*w) & mask != 0)
+        || rest
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .any(|p| u16::from_le_bytes(*p) & mask as u16 != 0)
+    {
+        return None;
+    }
+    let mut ascii = Vec::with_capacity(body.len() / 2);
+    #[cfg(target_arch = "x86_64")]
+    let tail = {
+        use std::arch::x86_64::*;
+        let (chunks, tail) = body.as_chunks::<32>();
+        for c in chunks {
+            // SAFETY: the two unaligned 16-byte reads cover this full
+            // 32-byte array; transmuting the packed vector preserves its bytes.
+            let packed: [u8; 16] = unsafe {
+                let first = _mm_loadu_si128(c.as_ptr().cast());
+                let last = _mm_loadu_si128(c.as_ptr().add(16).cast());
+                let v = if little {
+                    _mm_packus_epi16(first, last)
+                } else {
+                    _mm_packus_epi16(_mm_srli_epi16(first, 8), _mm_srli_epi16(last, 8))
+                };
+                std::mem::transmute(v)
+            };
+            ascii.extend_from_slice(&packed);
+        }
+        tail
     };
-    (ending, crlf)
+    #[cfg(not(target_arch = "x86_64"))]
+    let tail = body;
+    let offset = usize::from(!little);
+    ascii.extend(tail.as_chunks::<2>().0.iter().map(|p| p[offset]));
+    // SAFETY: every input word was checked to be ASCII.
+    Some(unsafe { String::from_utf8_unchecked(ascii) })
 }
 
-fn decode(mut bytes: Vec<u8>) -> Result<(String, &'static str), String> {
+fn decode_and_scan(mut bytes: Vec<u8>) -> Result<(String, &'static str, TextStats), String> {
     let invalid_encoding = || "Save this document as UTF-8 or UTF-16 and try again.".to_owned();
     if let [0xff, 0xfe, body @ ..] | [0xfe, 0xff, body @ ..] = bytes.as_slice() {
         if body.len() % 2 != 0 {
@@ -482,12 +524,18 @@ fn decode(mut bytes: Vec<u8>) -> Result<(String, &'static str), String> {
         } else {
             (u16::from_be_bytes as fn(_) -> _, "UTF-16 BE")
         };
-        let words = body.as_chunks::<2>().0.iter().copied().map(to_word);
-        let mut content = String::with_capacity(body.len() / 2);
-        for character in char::decode_utf16(words) {
-            content.push(character.map_err(|_| invalid_encoding())?);
-        }
-        return Ok((content, encoding));
+        let content = if let Some(content) = ascii_utf16(body, bytes[0] == 0xff) {
+            content
+        } else {
+            let words = body.as_chunks::<2>().0.iter().copied().map(to_word);
+            let mut content = String::with_capacity(body.len() / 2);
+            for character in char::decode_utf16(words) {
+                content.push(character.map_err(|_| invalid_encoding())?);
+            }
+            content
+        };
+        let stats = text_stats::scan(content.as_bytes());
+        return Ok((content, encoding, stats));
     }
     let encoding = if bytes.starts_with(&[0xef, 0xbb, 0xbf]) {
         bytes.copy_within(3.., 0);
@@ -496,9 +544,19 @@ fn decode(mut bytes: Vec<u8>) -> Result<(String, &'static str), String> {
     } else {
         "UTF-8"
     };
-    String::from_utf8(bytes)
-        .map(|content| (content, encoding))
-        .map_err(|_| invalid_encoding())
+    let stats = text_stats::scan(&bytes);
+    let content = if stats.non_ascii {
+        String::from_utf8(bytes).map_err(|_| invalid_encoding())?
+    } else {
+        // SAFETY: scan examined every byte and found no high bit; ASCII is UTF-8.
+        unsafe { String::from_utf8_unchecked(bytes) }
+    };
+    Ok((content, encoding, stats))
+}
+
+#[cfg(test)]
+fn decode(bytes: Vec<u8>) -> Result<(String, &'static str), String> {
+    decode_and_scan(bytes).map(|(content, encoding, _)| (content, encoding))
 }
 
 fn image_mime(path: &Path) -> Option<&'static str> {
@@ -517,6 +575,101 @@ fn image_mime(path: &Path) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stats_match_scalar_reference_at_vector_and_utf8_boundaries() {
+        for pad in 0..35 {
+            for newline in ["", "\r", "\n", "\r\n", "\r\r\n", "\r\n\n", "\r\n\r"] {
+                for text in ["", "a", "🚀", "é中", "\0"] {
+                    let source = format!("{}{newline}{text}{newline}{text}", "x".repeat(pad));
+                    let stats = text_stats::scan(source.as_bytes());
+                    let crlf = source.matches("\r\n").count();
+                    let bare_lf = source.matches('\n').count() != crlf;
+                    let bare_cr = source.matches('\r').count() != crlf;
+                    let ending = match (crlf != 0, bare_lf, bare_cr) {
+                        (true, false, false) => "CRLF",
+                        (false, true, false) => "LF",
+                        (false, false, true) => "CR",
+                        (false, false, false) => "",
+                        _ => "Mixed",
+                    };
+                    assert_eq!(stats.chars, source.chars().count());
+                    assert_eq!(stats.crlf, crlf);
+                    assert_eq!(stats.endings(), ending);
+                    assert_eq!(stats.has_nul, source.contains('\0'));
+                    assert_eq!(stats.non_ascii, !source.is_ascii());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_utf8_is_rejected_at_block_boundaries() {
+        for len in [1, 15, 16, 17, 255 * 16, 255 * 16 + 1, 8193] {
+            for index in [0, len / 2, len - 1] {
+                let mut bytes = vec![b'x'; len];
+                bytes[index] = 0xff;
+                assert!(decode(bytes).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn counts_all_matches_across_simd_reduction_groups() {
+        let source = "\r\n🤍é".repeat(4_097);
+        let stats = text_stats::scan(source.as_bytes());
+        assert_eq!(stats.chars, 4 * 4_097);
+        assert_eq!(stats.crlf, 4_097);
+        assert_eq!(stats.endings(), "CRLF");
+        assert!(!stats.has_nul);
+        assert!(stats.non_ascii);
+    }
+
+    #[test]
+    fn larger_plain_files_open_without_relaxing_markdown_limit() {
+        use std::{
+            fs,
+            time::{SystemTime, UNIX_EPOCH},
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "sketio-open-limit-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        let txt = dir.join("large.txt");
+        let md = dir.join("large.Markdown");
+        let bytes = MARKDOWN_DOCUMENT_LIMIT as usize + 1;
+        assert_eq!(document_limit(&txt), 64 * 1024 * 1024);
+        assert_eq!(document_limit(&md), 16 * 1024 * 1024);
+        fs::write(&txt, vec![b'x'; bytes]).unwrap();
+        let doc = Document::open(&txt).unwrap();
+        assert_eq!(doc.char_count, bytes);
+        assert_eq!(doc.source.len(), bytes);
+        assert_eq!(doc.source.as_bytes().last(), Some(&b'x'));
+        drop(doc);
+        fs::rename(&txt, &md).unwrap();
+        assert!(Document::open(&md).err().unwrap().contains("16 MiB"));
+        fs::rename(&md, &txt).unwrap();
+        File::options()
+            .write(true)
+            .open(&txt)
+            .unwrap()
+            .set_len(DOCUMENT_LIMIT + 1)
+            .unwrap();
+        assert!(Document::open(&txt).err().unwrap().contains("64 MiB"));
+    }
 
     #[test]
     fn renders_tables_tasks_code_and_footnotes() {
@@ -642,6 +795,51 @@ Press <kbd>Ctrl</kbd>.
             ("Hi".into(), "UTF-8 BOM"),
         );
         assert!(decode(b"\xff".to_vec()).is_err());
+    }
+
+    #[test]
+    fn utf16_packing_checks_every_word_and_preserves_bom_and_endianness() {
+        for little in [true, false] {
+            let encode = |words: &[u16]| {
+                let mut bytes = if little {
+                    vec![0xff, 0xfe]
+                } else {
+                    vec![0xfe, 0xff]
+                };
+                for w in words {
+                    let pair = if little {
+                        w.to_le_bytes()
+                    } else {
+                        w.to_be_bytes()
+                    };
+                    bytes.extend_from_slice(&pair);
+                }
+                bytes
+            };
+            for len in [127, 128, 129, 143, 144, 145, 4097] {
+                let source: Vec<_> = b"test\r\n\0~"
+                    .iter()
+                    .cycle()
+                    .take(len)
+                    .map(|&b| u16::from(b))
+                    .collect();
+                let expected = String::from_utf16(&source).unwrap();
+                let (actual, encoding, stats) = decode_and_scan(encode(&source)).unwrap();
+                assert_eq!(actual, expected);
+                assert_eq!(encoding, if little { "UTF-16 LE" } else { "UTF-16 BE" });
+                assert_eq!(stats, text_stats::scan(expected.as_bytes()));
+                for index in [0, len / 2, len - 1] {
+                    for replacement in [0x80, 0x401, 0xfeff, 0xd800, 0xdfff] {
+                        let mut words = source.clone();
+                        words[index] = replacement;
+                        assert_eq!(
+                            decode(encode(&words)).ok().map(|p| p.0),
+                            String::from_utf16(&words).ok()
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

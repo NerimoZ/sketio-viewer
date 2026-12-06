@@ -361,6 +361,10 @@ fn main() {
 }
 
 fn run() -> io::Result<()> {
+    // Reading and validating the first command-line document is independent of
+    // loading RichEdit, registering the window classes and creating the controls.
+    // Keep all HWNDs on this thread and join before the document is displayed.
+    let (separate_window, startup_files) = startup_files(env::args_os().skip(1));
     unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     unsafe { SetCurrentProcessExplicitAppUserModelID(wide(APP_USER_MODEL_ID).as_ptr()) };
     rich_edit::load_control()?;
@@ -387,16 +391,6 @@ fn run() -> io::Result<()> {
     let window_settings = read_window_settings(settings.as_deref());
     let dpi = unsafe { GetDpiForSystem() }.max(96) as i32;
     let (initial_width, initial_height) = initial_size(window_settings, dpi);
-    let separate_window = env::args_os().any(|arg| arg == "--new-window");
-    let Startup {
-        tabs,
-        active,
-        zoom,
-        error: startup_error,
-        session_base,
-    } = startup_tabs(settings.as_deref(), separate_window);
-    let document = Rc::clone(&tabs[active].document);
-    let position = tabs[active].position;
     let instance = unsafe { GetModuleHandleW(ptr::null()) };
     floating::register(instance)?;
     let search_name = wide(SEARCH_CLASS);
@@ -427,7 +421,7 @@ fn run() -> io::Result<()> {
         CreateWindowExW(
             WS_EX_APPWINDOW,
             class_name.as_ptr(),
-            wide(window_title(&document)).as_ptr(),
+            wide(APP_NAME).as_ptr(),
             WS_POPUP
                 | WS_THICKFRAME
                 | WS_SYSMENU
@@ -458,6 +452,15 @@ fn run() -> io::Result<()> {
     set_window_icons(window);
     floating::disable_shadow(window);
     let controls = Controls::create(window)?;
+    let Startup {
+        tabs,
+        active,
+        zoom,
+        error: startup_error,
+        session_base,
+    } = startup_tabs(settings.as_deref(), separate_window, startup_files);
+    let document = Rc::clone(&tabs[active].document);
+    let position = tabs[active].position;
     let app = Box::new(RefCell::new(App {
         window,
         controls,
@@ -549,8 +552,13 @@ fn run() -> io::Result<()> {
             rich_edit::set_wrap(app.controls.document, false);
         }
         app.refresh(false).map_err(io::Error::other)?;
-        rich_edit::set_position(app.controls.document, position);
-        app.sync_scroll();
+        // refresh already synchronizes the scroll bar; the normal initial
+        // position is the origin. Only restore and resync if it actually moved.
+        let current = rich_edit::position(app.controls.document);
+        if position.x != current.x || position.y != current.y {
+            rich_edit::set_position(app.controls.document, position);
+            app.sync_scroll();
+        }
     }
     unsafe {
         ShowWindow(
@@ -994,12 +1002,7 @@ impl App {
                 return;
             }
         };
-        if let Some(index) = self.tabs.iter().position(|tab| {
-            tab.document
-                .path
-                .as_deref()
-                .is_some_and(|p| same_file(p, &path))
-        }) {
+        if let Some(index) = tab_for_path(&self.tabs, &path) {
             self.switch_tab(index);
             return;
         }
@@ -1313,7 +1316,13 @@ impl App {
             return;
         }
         self.status_selection = Some(selection);
-        self.cursor = rich_edit::cursor(self.controls.document, selection);
+        self.cursor = if selection.start == 0 && selection.end == 0 {
+            // A fresh editor is at line 1, column 1. In particular, don't
+            // request a complete text snapshot when TOM isn't available.
+            rich_edit::Cursor::default()
+        } else {
+            rich_edit::cursor(self.controls.document, selection)
+        };
         self.redraw_status();
     }
 
@@ -1841,7 +1850,7 @@ impl App {
         self.measured_scroll = false;
         self.scroll_limit = None;
         let reader = self.controls.document;
-        let old_position = rich_edit::position(reader);
+        let old_position = preserve.then(|| rich_edit::position(reader));
         let old_selection = preserve.then(|| match (self.wants_editor(), self.editable()) {
             (true, false) => self.tabs[self.active_tab].caret,
             (false, true) => CharRange::default(),
@@ -1885,7 +1894,8 @@ impl App {
                     );
                 }
             } else {
-                let styled = self.live_lines.iter().any(live_markdown::Line::formatted)
+                let has_formatting = self.live_lines.iter().any(live_markdown::Line::formatted);
+                let styled = has_formatting
                     && rich_edit::new_styled_text(
                         reader,
                         &self.live_document_rtf(live_rtf::ImportTarget::Document),
@@ -1893,12 +1903,12 @@ impl App {
                     )
                     .is_ok();
                 if !styled {
-                    rich_edit::new_text(reader, source, palette);
+                    rich_edit::new_text(reader, source, palette, self.editor_limit());
                 }
                 rich_edit::select(reader, selection, false);
                 if styled {
                     self.set_live_typing_style(selection);
-                } else if self.live_lines.iter().any(live_markdown::Line::formatted) {
+                } else if has_formatting {
                     self.show_cached_live();
                 }
             }
@@ -1926,7 +1936,7 @@ impl App {
             }
         }
         rich_edit::zoom(reader, self.zoom);
-        if preserve {
+        if let Some(old_position) = old_position {
             rich_edit::set_position(reader, old_position);
         }
         self.width_twips = width_twips;
@@ -1992,6 +2002,14 @@ impl App {
                 "markdown.txt",
                 self.markdown_mode == MarkdownMode::Live,
             );
+        }
+    }
+
+    fn editor_limit(&self) -> u64 {
+        if self.document.is_markdown() {
+            document::MARKDOWN_DOCUMENT_LIMIT
+        } else {
+            document::DOCUMENT_LIMIT
         }
     }
 
@@ -2177,7 +2195,7 @@ impl App {
                 .map(|line| line.text.as_str())
                 .collect::<Vec<_>>()
                 .join("\n");
-            rich_edit::new_text(reader, &source, palette);
+            rich_edit::new_text(reader, &source, palette, document::MARKDOWN_DOCUMENT_LIMIT);
             rich_edit::select(reader, selection, false);
             rich_edit::set_position(reader, position);
             let formatted: Vec<_> = self
@@ -2574,10 +2592,12 @@ impl App {
             alert(self.window, "This file is already open in another tab.");
             return false;
         }
+        // Keep the live draft intact on errors without copying the entire
+        // edited document a second time just to borrow it for the encoder.
         let source = tab
             .draft
-            .clone()
-            .map(Cow::Owned)
+            .as_deref()
+            .map(Cow::Borrowed)
             .unwrap_or_else(|| file_edit::normalized(&tab.document.source));
         let result = if tab
             .document
@@ -3110,7 +3130,7 @@ impl App {
             let Some(output) = self.matches.replace_all(
                 &rich_edit::search_units(reader),
                 &replacement,
-                document::DOCUMENT_LIMIT as usize,
+                self.editor_limit() as usize,
             ) else {
                 alert(
                     self.window,
@@ -3360,7 +3380,43 @@ struct Startup {
     session_base: Option<session::Workspace>,
 }
 
-fn startup_tabs(directory: Option<&Path>, separate: bool) -> Startup {
+/// Start just one read concurrently with UI setup. Other paths stay ordered
+/// and run on demand, rather than opening an unbounded number of files at once.
+fn startup_files(
+    args: impl Iterator<Item = std::ffi::OsString>,
+) -> (bool, impl Iterator<Item = Result<Document, String>>) {
+    let mut separate = false;
+    let paths: Vec<_> = args
+        .filter_map(|arg| {
+            if arg == "--new-window" {
+                separate = true;
+                None
+            } else {
+                Some(PathBuf::from(arg))
+            }
+        })
+        .collect();
+    let mut first = paths.first().and_then(|path| {
+        let path = path.clone();
+        std::thread::Builder::new()
+            .name("open-document".into())
+            .spawn(move || Document::open(&path))
+            .ok()
+    });
+    let files = paths.into_iter().map(move |path| match first.take() {
+        Some(worker) => worker
+            .join()
+            .unwrap_or_else(|_| Err("The document loader stopped unexpectedly.".into())),
+        None => Document::open(&path),
+    });
+    (separate, files)
+}
+
+fn startup_tabs(
+    directory: Option<&Path>,
+    separate: bool,
+    files: impl Iterator<Item = Result<Document, String>>,
+) -> Startup {
     let mut tabs = Vec::new();
     let mut active = 0;
     let mut zoom = 100;
@@ -3416,20 +3472,14 @@ fn startup_tabs(directory: Option<&Path>, separate: bool) -> Startup {
 
     let mut explicit_tab = None;
     let mut error = None;
-    for path in env::args_os()
-        .skip(1)
-        .filter(|arg| arg != "--new-window")
-        .map(PathBuf::from)
-    {
-        match Document::open(&path) {
+    for opened in files {
+        match opened {
             Ok(document) => {
-                let index = if let Some(index) = tabs.iter().position(|tab| {
-                    tab.document
-                        .path
-                        .as_deref()
-                        .zip(document.path.as_deref())
-                        .is_some_and(|(previous, requested)| same_file(previous, requested))
-                }) {
+                let index = if let Some(index) = document
+                    .path
+                    .as_deref()
+                    .and_then(|p| tab_for_path(&tabs, p))
+                {
                     if tabs[index].deferred {
                         tabs[index].document = Rc::new(document);
                         tabs[index].deferred = false;
@@ -4329,20 +4379,47 @@ fn window_title(doc: &Document) -> String {
     }
 }
 
+fn file_id(path: &Path) -> Option<(u32, u32, u32)> {
+    let info = file_edit::file_information(&fs::File::open(path).ok()?).ok()?;
+    let id = (
+        info.dwVolumeSerialNumber,
+        info.nFileIndexHigh,
+        info.nFileIndexLow,
+    );
+    ((id.1, id.2) != (0, 0)).then_some(id)
+}
+
+fn tab_for_path(tabs: &[Tab], requested: &Path) -> Option<usize> {
+    // First matching tab wins, even if an older session lists two hard links.
+    // Identify the requested file at most once and only for a different
+    // spelling; an exact match in the first tab needs no disk access.
+    let id = std::cell::OnceCell::new();
+    let canonical = std::cell::OnceCell::new();
+    tabs.iter().position(|tab| {
+        let Some(path) = tab.document.path.as_deref() else {
+            return false;
+        };
+        if path == requested {
+            return true;
+        }
+        match (*id.get_or_init(|| file_id(requested)), file_id(path)) {
+            (Some(a), Some(b)) => a == b,
+            _ => fs::canonicalize(path).is_ok_and(|a| {
+                canonical
+                    .get_or_init(|| fs::canonicalize(requested).ok())
+                    .as_ref()
+                    == Some(&a)
+            }),
+        }
+    })
+}
+
 fn same_file(left: &Path, right: &Path) -> bool {
     if left == right {
         return true;
     }
-    let identity = |path| -> io::Result<_> {
-        let info = file_edit::file_information(&fs::File::open(path)?)?;
-        Ok((
-            info.dwVolumeSerialNumber,
-            info.nFileIndexHigh,
-            info.nFileIndexLow,
-        ))
-    };
-    match (identity(left), identity(right)) {
-        (Ok(a), Ok(b)) if (a.1, a.2) != (0, 0) && (b.1, b.2) != (0, 0) => a == b,
+    match (file_id(left), file_id(right)) {
+        (Some(a), Some(b)) => a == b,
         _ => fs::canonicalize(left).is_ok_and(|a| fs::canonicalize(right).is_ok_and(|b| a == b)),
     }
 }
@@ -4451,6 +4528,36 @@ fn hit_test(window: HWND, position: LPARAM) -> LRESULT {
 #[cfg(test)]
 mod settings_tests {
     use super::*;
+
+    #[test]
+    fn command_line_open_preserves_text_order_errors_and_active_file() {
+        let dir = env::temp_dir().join(format!("viewer-startup-{}", session::new_tab_id()));
+        fs::create_dir(&dir).unwrap();
+        let first = dir.join("first.txt");
+        let second = dir.join("second.md");
+        fs::write(&first, "first 🌸\r\n").unwrap();
+        fs::write(&second, "# Second").unwrap();
+        let args = [
+            "--new-window".into(),
+            first.clone().into_os_string(),
+            dir.join("missing.txt").into_os_string(),
+            second.clone().into_os_string(),
+            first.clone().into_os_string(),
+        ];
+        let (separate, files) = startup_files(args.into_iter());
+        let startup = startup_tabs(None, separate, files);
+        assert!(separate);
+        assert!(startup.error.is_some());
+        assert_eq!(startup.active, 0);
+        assert_eq!(startup.tabs.len(), 2);
+        assert_eq!(startup.tabs[0].document.source, "first 🌸\r\n");
+        assert_eq!(startup.tabs[1].document.source, "# Second");
+        let alias = dir.join("alias.txt");
+        fs::hard_link(&first, &alias).unwrap();
+        assert_eq!(tab_for_path(&startup.tabs, &alias), Some(0));
+        assert_eq!(tab_for_path(&startup.tabs, &second), Some(1));
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn deferred_tab_reads_only_on_activation_and_survives_a_failed_attempt() {
