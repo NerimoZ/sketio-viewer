@@ -87,6 +87,11 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           & ./candidate/tools/bench/run-session.ps1 -Baseline baseline/target/release/SketioViewer.exe -Candidate candidate/target/release/SketioViewer.exe -Probe (Join-Path $env:RUNNER_TEMP 'sketio-bench/sketio-probe.exe') -OutDir (Join-Path $env:RUNNER_TEMP 'sketio-session') -Runs 3
+      - name: Compare launch with three or more large background documents
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & ./candidate/tools/bench/run-batch.ps1 -Baseline baseline/target/release/SketioViewer.exe -Candidate candidate/target/release/SketioViewer.exe -Probe (Join-Path $env:RUNNER_TEMP 'sketio-bench/sketio-probe.exe') -OutDir (Join-Path $env:RUNNER_TEMP 'sketio-batch') -Runs 5
       - name: Upload measurements only
         uses: actions/upload-artifact@v4
         if: always()
@@ -98,6 +103,8 @@ jobs:
             ${{ runner.temp }}/sketio-bench/startup-large.trace
             ${{ runner.temp }}/sketio-session/session-samples.csv
             ${{ runner.temp }}/sketio-session/session-summary.json
+            ${{ runner.temp }}/sketio-batch/batch-samples.csv
+            ${{ runner.temp }}/sketio-batch/batch-summary.json
           if-no-files-found: warn
       - name: Enforce native benchmark verdict
         if: always() && steps.process-bench.outcome == 'failure'

@@ -103,16 +103,19 @@ static int exact_small(HWND control, const wchar_t *expected) {
          eq_newlines(expected, text);
 }
 int wmain(int argc, wchar_t **v) {
-  if (argc < 5 || argc > 8 || (argc > 5 && _wtoi(v[3]) != 1)) {
-    fprintf(stderr,
-            "probe.exe app.exe fixture.txt repetitions label "
-            "[profile [expected.txt|--seed-draft [other-active.txt]]]\n");
+  const int batch = argc >= 8 && !wcscmp(v[6], L"--batch");
+  if (argc < 5 || (!batch && argc > 8) || argc > 40 ||
+      (argc > 5 && _wtoi(v[3]) != 1)) {
+    fprintf(
+        stderr,
+        "probe.exe app.exe fixture.txt repetitions label "
+        "[profile [expected.txt|--seed-draft|--batch [additional files...]]]\n");
     return 1;
   }
   const int session = argc > 5;
   const int seed = argc == 7 && !wcscmp(v[6], L"--seed-draft");
-  const int activate = argc == 8;
-  const wchar_t *expected = (argc >= 7 && !seed) ? v[6] : v[2];
+  const int activate = !batch && argc == 8;
+  const wchar_t *expected = (argc >= 7 && !seed && !batch) ? v[6] : v[2];
   wchar_t *active_text = NULL;
   if (activate) {
     size_t an = 0;
@@ -181,13 +184,23 @@ int wmain(int argc, wchar_t **v) {
         return 4;
     }
     wchar_t command[32768];
-    const int written =
-        session && !seed
+    int written =
+        session && !seed && !batch
             ? _snwprintf(command, 32768, L"\"%ls\"", v[1])
             : _snwprintf(command, 32768, L"\"%ls\" --new-window \"%ls\"", v[1],
                          name);
     if (written < 0 || written >= 32767)
       return 4;
+    if (batch)
+      for (int extra = 7; extra < argc; ++extra) {
+        if (wcschr(v[extra], L'"'))
+          return 4;
+        const int room = 32768 - written;
+        const int added = _snwprintf(command + written, room, L" \"%ls\"", v[extra]);
+        if (added < 0 || added >= room)
+          return 4;
+        written += added;
+      }
     STARTUPINFOW si = {0};
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi = {0};

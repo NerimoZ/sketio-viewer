@@ -3806,6 +3806,16 @@ impl StartupTab {
         Ok(tab)
     }
 
+    fn load(&mut self) -> Result<(), String> {
+        if self.deferred {
+            let (document, draft) = load_tab_content(&self.document, self.recovery.as_ref())?;
+            self.document = document;
+            self.draft = draft;
+            self.deferred = false;
+        }
+        Ok(())
+    }
+
     fn into_tab(self) -> Tab {
         let mut tab = Tab::new(Arc::new(self.document));
         if let Some(id) = self.session_id {
@@ -3867,19 +3877,30 @@ fn prepare_workspace(
     (startup, mode, prepared)
 }
 
-fn open_workspace(directory: Option<&Path>, separate: bool, paths: &[PathBuf]) -> Startup {
-    startup_tabs(
-        directory,
-        separate,
-        paths.iter().map(|path| Document::open(path)),
-    )
+// Validate an inactive command-line file without reading its contents. The
+// usual bounded, race-safe import runs again when its tab becomes active.
+fn probe_explicit_document(path: &Path) -> io::Result<()> {
+    if document::unsafe_windows_path(path) {
+        return Err(io::Error::other(
+            "Windows device names and unsafe paths cannot be opened.",
+        ));
+    }
+    let file = fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::other("The path does not point to a file."));
+    }
+    let limit = document::document_limit(path);
+    if metadata.len() > limit {
+        return Err(io::Error::other(format!(
+            "File exceeds {} MiB.",
+            limit / 1024 / 1024
+        )));
+    }
+    Ok(())
 }
 
-fn startup_tabs(
-    directory: Option<&Path>,
-    separate: bool,
-    files: impl Iterator<Item = Result<Document, String>>,
-) -> Startup {
+fn open_workspace(directory: Option<&Path>, separate: bool, paths: &[PathBuf]) -> Startup {
     let mut tabs = Vec::new();
     let mut active = 0;
     let mut zoom = 100;
@@ -3926,11 +3947,20 @@ fn startup_tabs(
             };
             tabs.push(tab);
         }
-    } else if !separate
-        && let Some(document) =
-            read_recent_document(directory).and_then(|path| Document::open(&path).ok())
-    {
-        tabs.push(StartupTab::new(document));
+    } else if !separate && let Some(path) = read_recent_document(directory) {
+        if paths.is_empty() {
+            if let Ok(document) = Document::open(&path) {
+                tabs.push(StartupTab::new(document));
+            }
+        } else if let Ok(tab) = StartupTab::restore(path)
+            && tab
+                .document
+                .path
+                .as_deref()
+                .is_some_and(|path| probe_explicit_document(path).is_ok())
+        {
+            tabs.push(tab);
+        }
     }
 
     let mut error = None;
@@ -3996,54 +4026,85 @@ fn startup_tabs(
     }
 
     let mut explicit_tab = None;
-    for opened in files {
-        match opened {
-            Ok(document) => {
-                let index = if let Some(index) = document.path.as_deref().and_then(|p| {
-                    find_tab_path(tabs.iter().map(|tab| tab.document.path.as_deref()), p)
-                }) {
-                    if tabs[index].deferred && tabs[index].recovery.is_none() {
+    for requested in paths {
+        let path = match Document::absolute_path(requested) {
+            Ok(path) => path,
+            Err(problem) => {
+                error.get_or_insert(problem);
+                continue;
+            }
+        };
+        if document::unsafe_windows_path(&path) {
+            error.get_or_insert_with(|| {
+                "Windows device names and unsafe paths cannot be opened.".into()
+            });
+            continue;
+        }
+        let matching = find_tab_path(tabs.iter().map(|tab| tab.document.path.as_deref()), &path);
+        // A recovery record is an independent editable snapshot. An offline
+        // or replaced original must not block opening that saved draft.
+        let recovered = matching.is_some_and(|index| tabs[index].recovery.is_some());
+        if explicit_tab.is_none() {
+            if let Some(index) = matching
+                && recovered
+            {
+                match tabs[index].load() {
+                    Ok(()) => explicit_tab = Some(index),
+                    Err(problem) => {
+                        error.get_or_insert(problem);
+                    }
+                }
+                continue;
+            }
+            match Document::open(&path) {
+                Ok(document) => {
+                    let index = if let Some(index) = matching {
                         tabs[index].document = document;
                         tabs[index].deferred = false;
-                    }
-                    index
-                } else if tabs.len() == 1
-                    && tabs[0].document.path.is_none()
-                    && tabs[0].recovery.is_none()
-                {
-                    tabs[0] = StartupTab::new(document);
-                    0
-                } else {
-                    let index = tabs.len();
-                    tabs.push(StartupTab::new(document));
-                    index
-                };
-                explicit_tab.get_or_insert(index);
+                        index
+                    } else if tabs.len() == 1
+                        && tabs[0].document.path.is_none()
+                        && tabs[0].recovery.is_none()
+                    {
+                        tabs[0] = StartupTab::new(document);
+                        0
+                    } else {
+                        let index = tabs.len();
+                        tabs.push(StartupTab::new(document));
+                        index
+                    };
+                    explicit_tab = Some(index);
+                }
+                Err(problem) => {
+                    error.get_or_insert(problem);
+                }
             }
-            Err(message) => {
-                error.get_or_insert(message);
+        } else if !recovered {
+            match probe_explicit_document(&path) {
+                Ok(()) if matching.is_none() => {
+                    let mut tab = StartupTab::new(Document::from_source(String::new(), Some(path)));
+                    tab.deferred = true;
+                    tabs.push(tab);
+                }
+                Ok(()) => {}
+                Err(problem) => {
+                    error.get_or_insert_with(|| format!("Could not read the document. {problem}"));
+                }
             }
         }
     }
     let active = tab_load_order(tabs.len(), explicit_tab.unwrap_or(active))
         .find(|&index| {
             let tab = &mut tabs[index];
-            if tab.deferred {
-                match load_tab_content(&tab.document, tab.recovery.as_ref()) {
-                    Ok((document, draft)) => {
-                        tab.document = document;
-                        tab.draft = draft;
+            match tab.load() {
+                Ok(()) => true,
+                Err(problem) => {
+                    if tab.recovery.is_some() {
+                        error.get_or_insert(problem);
                     }
-                    Err(problem) => {
-                        if tab.recovery.is_some() {
-                            error.get_or_insert(problem);
-                        }
-                        return false;
-                    }
+                    false
                 }
-                tab.deferred = false;
             }
-            true
         })
         .unwrap_or_else(|| {
             tabs.push(StartupTab::new(empty_workspace(separate)));
@@ -5167,12 +5228,66 @@ mod settings_tests {
         assert_eq!(startup.active, 0);
         assert_eq!(startup.tabs.len(), 2);
         assert_eq!(startup.tabs[0].document.source, "first 🌸\r\n");
-        assert_eq!(startup.tabs[1].document.source, "# Second");
+        assert!(startup.tabs[1].deferred);
+        assert!(startup.tabs[1].document.source.is_empty());
         let alias = dir.join("alias.txt");
         fs::hard_link(&first, &alias).unwrap();
-        let tabs: Vec<_> = startup.tabs.into_iter().map(StartupTab::into_tab).collect();
+        let mut tabs: Vec<_> = startup.tabs.into_iter().map(StartupTab::into_tab).collect();
         assert_eq!(tab_for_path(&tabs, &alias), Some(0));
         assert_eq!(tab_for_path(&tabs, &second), Some(1));
+        tabs[1].load().unwrap();
+        assert_eq!(tabs[1].document.source, "# Second");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn command_line_defers_content_validation_after_first_valid_file() {
+        let dir = env::temp_dir().join(format!("viewer-file-args-{}", session::new_tab_id()));
+        fs::create_dir(&dir).unwrap();
+        let malformed = dir.join("malformed.txt");
+        let primary = dir.join("first.txt");
+        let later = dir.join("later.txt");
+        let too_large = dir.join("over-limit.md");
+        fs::write(&malformed, [0xffu8]).unwrap();
+        fs::write(&primary, "active 🦀").unwrap();
+        fs::write(&later, "original inactive").unwrap();
+        fs::File::create(&too_large)
+            .unwrap()
+            .set_len(document::MARKDOWN_DOCUMENT_LIMIT + 1)
+            .unwrap();
+
+        // Invalid content in an already inactive argument does not get read at launch.
+        let startup = open_workspace(
+            None,
+            true,
+            &[primary.clone(), malformed.clone(), later.clone()],
+        );
+        assert!(startup.error.is_none());
+        assert_eq!(startup.active, 0);
+        assert_eq!(startup.tabs[0].document.source, "active 🦀");
+        assert!(startup.tabs[1].deferred && startup.tabs[1].document.source.is_empty());
+        assert!(startup.tabs[2].deferred && startup.tabs[2].document.source.is_empty());
+        let mut tabs: Vec<_> = startup.tabs.into_iter().map(StartupTab::into_tab).collect();
+        assert!(tabs[1].load().is_err());
+        assert!(tabs[1].deferred);
+        fs::write(&later, "latest inactive 🌷").unwrap();
+        tabs[2].load().unwrap();
+        assert_eq!(tabs[2].document.source, "latest inactive 🌷");
+
+        let startup = open_workspace(
+            None,
+            true,
+            &[malformed, primary.clone(), later.clone(), too_large.clone()],
+        );
+        assert!(startup.error.is_some());
+        assert_eq!(
+            startup.tabs[startup.active].document.path.as_deref(),
+            Some(primary.as_path())
+        );
+        assert_eq!(startup.tabs.len(), 2);
+        let oversized = open_workspace(None, true, &[primary, too_large]);
+        assert_eq!(oversized.tabs.len(), 1);
+        assert!(oversized.error.unwrap().contains("exceeds 16 MiB"));
         fs::remove_dir_all(dir).unwrap();
     }
 
