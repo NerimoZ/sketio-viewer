@@ -4,6 +4,10 @@ name: Windows desktop benchmark
 on:
   push:
     branches: [test02]
+    paths-ignore:
+      - 'tools/bench/engine_probe.c'
+      - '.github/workflows/editor-engine-experiment.yml'
+      - '.github/workflows/desktop-benchmark.yml'
 
 permissions:
   contents: read

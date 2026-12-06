@@ -1,0 +1,71 @@
+name: Isolated text engine experiment
+
+# No application or release uses the alternate editor. Only synthetic input
+# goes to the test process and the temporary upstream build is not published.
+on:
+  push:
+    branches: [test02]
+    paths:
+      - 'tools/bench/engine_probe.c'
+      - '.github/workflows/editor-engine-experiment.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  compare-controls:
+    runs-on: windows-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build the pinned upstream component and standalone comparison
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $work = Join-Path $env:RUNNER_TEMP 'editor-engine'
+          New-Item -ItemType Directory -Path $work | Out-Null
+          $archive = Join-Path $work 'scintilla570.tgz'
+          Invoke-WebRequest 'https://www.scintilla.org/scintilla570.tgz' -OutFile $archive
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne 'cc9a20bb7ce9fdd8f4ef32a7ba69fa252fcab47f80a149acaa4f5dd597ea1d01') {
+            throw 'Unexpected upstream archive hash.'
+          }
+          tar -xf $archive -C $work
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $cpp = Get-Command 'g++.exe' -ErrorAction Stop
+          $c = Get-Command 'gcc.exe' -ErrorAction Stop
+          $make = Get-Command 'mingw32-make.exe' -ErrorAction SilentlyContinue
+          if (-not $make) { $make = Get-Command 'make.exe' -ErrorAction Stop }
+          & $make.Source -C (Join-Path $work 'scintilla/win32') -j2 '../bin/Scintilla.dll'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $dll = Join-Path $work 'scintilla/bin/Scintilla.dll'
+          Copy-Item $dll $work
+          Write-Host "Alternative DLL size: $((Get-Item $dll).Length) bytes"
+          & $c.Source -Wall -Wextra -Werror -Os -municode -s "-I$work/scintilla/include" tools/bench/engine_probe.c -o "$work/engine-probe.exe" -lpsapi
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Compare ASCII input on the same Windows desktop
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $work = Join-Path $env:RUNNER_TEMP 'editor-engine'
+          $ascii = [Text.Encoding]::ASCII
+          $line = $ascii.GetBytes("Synthetic document with punctuation {x} and C:\path.`r`n")
+          foreach ($size in @(4MB, 16MB)) {
+            $b = [byte[]]::new($size)
+            [Array]::Copy($line,$b,$line.Length)
+            for ($offset = $line.Length; $offset -lt $size; $offset += $write) {
+              $write = [Math]::Min($offset,$size-$offset)
+              [Buffer]::BlockCopy($b,0,$b,$offset,$write)
+            }
+            $fixture = Join-Path $work "ascii-$size.txt"
+            [IO.File]::WriteAllBytes($fixture,$b)
+            & "$work/engine-probe.exe" $fixture 3 1 | Tee-Object -FilePath "$work/control-$size.csv"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: isolated-control-measurements
+          path: ${{ runner.temp }}/editor-engine/control-*.csv
+          if-no-files-found: warn
