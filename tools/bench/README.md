@@ -32,3 +32,9 @@ Use `-FailOnRegression` to enforce the test02 guardrail: for the 4 and 16 MiB TX
 16 MiB background files in the command line. It compares when the active
 document is fully readable and savable. It does not claim that all background
 tabs have finished loading; their first activation is deliberately deferred.
+
+For developer-only comparison of native RichEdit loaders, the ignored tests
+`compare_native_plain_import`, `compare_native_utf8_rtf`, and
+`compare_native_tom_range_insert` can run individually in a Windows desktop.
+They check exact content and are **not** substitutions for the process benchmark.
+The plain-import matrix can take several minutes on wrapped Unicode fixtures.

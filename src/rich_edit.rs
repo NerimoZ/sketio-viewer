@@ -1851,6 +1851,191 @@ mod tests {
         Some(document)
     }
 
+    #[test]
+    #[ignore = "experimental TOM text insertion; no file API is used"]
+    fn compare_native_tom_range_insert() {
+        use windows_sys::Win32::Graphics::Gdi::UpdateWindow;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SW_SHOWNOACTIVATE, ShowWindow};
+
+        let _ui = native_ui();
+        let palette = Palette::new(true);
+        let routes = ["RTF", "TOM-range", "TOM-frozen"];
+        for (size, line) in [
+            (
+                1 << 20,
+                "Ordinary line on disk with path C:\\long\\file.txt and {braces} [0123456789].\r\n",
+            ),
+            (
+                4 << 20,
+                "Ordinary line on disk with path C:\\long\\file.txt and {braces} [0123456789].\r\n",
+            ),
+            (
+                128 << 10,
+                "Строка, Ελληνικά, 中文, 🦀, café e\u{301} and \t literal.\r\n\r",
+            ),
+        ] {
+            let text = format!(
+                "{{\\rtf1 literal}}\r\n{}\r\nEOF",
+                line.repeat((size - 25) / line.len())
+            );
+            assert!(can_stream_plain(&text));
+            let expected = crate::file_edit::normalized(&text);
+            let native_length = expected.encode_utf16().count();
+            let tail = CharRange {
+                start: native_length as i32 - 1,
+                end: native_length as i32,
+            };
+            let mut timings: [[f64; 3]; 3] = [[f64::NAN; 3]; 3];
+            for (round, timings) in timings.iter_mut().enumerate() {
+                for step in 0..routes.len() {
+                    let path = (step + round) % routes.len();
+                    println!("begin {} {} run {round}", routes[path], text.len());
+                    let control = unsafe {
+                        CreateWindowExW(
+                            0,
+                            wide(CLASS).as_ptr(),
+                            ptr::null(),
+                            WS_POPUP | STYLE,
+                            0,
+                            0,
+                            640,
+                            380,
+                            ptr::null_mut(),
+                            ptr::null_mut(),
+                            ptr::null_mut(),
+                            ptr::null(),
+                        )
+                    };
+                    assert!(!control.is_null());
+                    read_only(control, false);
+                    set_palette(control, palette);
+                    unsafe {
+                        SendMessageW(
+                            control,
+                            WM_USER + 53,
+                            0,
+                            crate::document::DOCUMENT_LIMIT as LPARAM,
+                        );
+                        SendMessageW(control, EM_SETEVENTMASK, 0, 0);
+                    };
+                    let start = std::time::Instant::now();
+                    let loaded = match path {
+                        0 => stream_plain_rtf(control, &text, palette),
+                        1 => insert_tom_bstr(control, &text),
+                        _ => {
+                            let mut loaded = false;
+                            format_without_undo(control, || {
+                                loaded = insert_tom_bstr(control, &text)
+                            });
+                            loaded
+                        }
+                    };
+                    unsafe { SendMessageW(control, 0x00cd, 0, 0) };
+                    let imported_ms = start.elapsed().as_secs_f64() * 1000.0;
+                    unsafe {
+                        ShowWindow(control, SW_SHOWNOACTIVATE);
+                        UpdateWindow(control);
+                    };
+                    let painted_ms = start.elapsed().as_secs_f64() * 1000.0;
+                    select(control, tail, true);
+                    let can_reach_tail = selection(control) == tail
+                        && char_position(control, tail.start).is_some()
+                        && get_text(control, 2) == "F";
+                    let tail_ms = start.elapsed().as_secs_f64() * 1000.0;
+                    let exact = loaded
+                        && can_reach_tail
+                        && text_length(control) == native_length
+                        && source(control) == expected;
+                    let mut appearance: CharFormat = unsafe { mem::zeroed() };
+                    appearance.size = size_of::<CharFormat>() as u32;
+                    select(control, CharRange { start: 0, end: 1 }, false);
+                    unsafe {
+                        SendMessageW(
+                            control,
+                            WM_USER + 58,
+                            SCF_SELECTION,
+                            ptr::from_mut(&mut appearance) as LPARAM,
+                        );
+                    }
+                    let style = appearance.text_color == palette.ink && appearance.height > 0;
+                    let undo = if exact && !has_history(control) {
+                        replace(control, tail, &wide("Z"));
+                        select(control, tail, false);
+                        let edited = get_text(control, 2) == "Z";
+                        let undone = rich_edit_test_undo(control) != 0;
+                        select(control, tail, false);
+                        edited && undone && get_text(control, 2) == "F"
+                    } else {
+                        false
+                    };
+                    let valid = exact && style && undo && !is_read_only(control);
+                    println!(
+                        "{} {} bytes: import={imported_ms:.1}ms paint={painted_ms:.1}ms tail={tail_ms:.1}ms exact={exact} style={style} undo={undo}",
+                        routes[path],
+                        text.len()
+                    );
+                    if valid {
+                        timings[path] = tail_ms;
+                    }
+                    unsafe { DestroyWindow(control) };
+                    if path == 0 {
+                        assert!(valid, "RTF control experiment must reproduce baseline");
+                    }
+                }
+            }
+            for (path, route) in routes.iter().enumerate() {
+                let a = timings[1][path];
+                let b = timings[2][path];
+                println!(
+                    "{route}, {} bytes, tail median={:.1}ms",
+                    text.len(),
+                    (a + b) / 2.0
+                );
+            }
+        }
+    }
+
+    fn insert_tom_bstr(control: HWND, source: &str) -> bool {
+        use windows_sys::Win32::Foundation::{SysAllocStringLen, SysFreeString};
+        use windows_sys::core::BSTR;
+
+        type Range = unsafe extern "system" fn(Interface, i32, i32, *mut Interface) -> i32;
+        type SetText = unsafe extern "system" fn(Interface, BSTR) -> i32;
+        let Some(document) = text_document(control) else {
+            return false;
+        };
+        let units: Vec<u16> = crate::file_edit::normalized(source)
+            .encode_utf16()
+            .map(|u| if u == 10 { 13 } else { u })
+            .collect();
+        let Some(length) = u32::try_from(units.len()).ok() else {
+            return false;
+        };
+        // SAFETY: ITextDocument::Range is slot 24, ITextRange::SetText
+        // is slot 8 (including IUnknown and IDispatch, see SDK tom.h).
+        // Get a degenerate range from the new *memory-only* control.
+        // SetText borrows the allocated BSTR; no TOM Open/Save is called.
+        unsafe {
+            let range_fn: Range = mem::transmute(*(*document.0).add(24));
+            let mut range = ptr::null_mut();
+            if range_fn(document.0, 0, 0, &mut range) < 0 || range.is_null() {
+                return false;
+            }
+            let range = TomInterface(range);
+            let set_text: SetText = mem::transmute(*(*range.0).add(8));
+            let bstr = SysAllocStringLen(units.as_ptr(), length);
+            if bstr.is_null() {
+                return false;
+            }
+            let hr = set_text(range.0, bstr);
+            SysFreeString(bstr);
+            if hr < 0 {
+                println!("ITextRange::SetText HRESULT = 0x{:08x}", hr as u32);
+            }
+            hr >= 0
+        }
+    }
+
     fn rich_edit_test_undo(control: HWND) -> isize {
         unsafe { SendMessageW(control, 0x00c7, 0, 0) } // EM_UNDO
     }

@@ -9,30 +9,18 @@ permissions:
   contents: read
 
 jobs:
-  import-paths:
+  tom-range:
     runs-on: windows-latest
-    timeout-minutes: 18
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Time Win32 import paths and test exact text
+      - name: Check in-memory TOM insertion against the native RTF import
         shell: pwsh
         run: |
           rustup toolchain install stable --profile minimal
-          cargo +stable test --release --locked compare_native_plain_import -- --ignored --nocapture --test-threads=1
-  unicode-import:
-    runs-on: windows-latest
-    timeout-minutes: 12
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Test native UTF-8 RTF without compromising exact source
-        shell: pwsh
-        run: |
-          rustup toolchain install stable --profile minimal
-          cargo +stable test --release --locked compare_native_utf8_rtf -- --ignored --nocapture --test-threads=1
+          cargo +stable test --release --locked compare_native_tom_range_insert -- --ignored --nocapture --test-threads=1
   compare:
     runs-on: windows-latest
     timeout-minutes: 45
